@@ -37,7 +37,11 @@ nonisolated final class ReaderStripTileLayer: CATiledLayer, @unchecked Sendable 
         super.init()
         tileSize = CGSize(width: 512, height: 512)
         levelsOfDetail = 1
-        levelsOfDetailBias = 2
+        // Long strips render at fitWidth and are never zoomed (single-finger pan is
+        // handed to the outer UIScrollView in continuous scroll), so a magnification
+        // LOD bias is pure overhead: it forces the highest-LOD tile on first display
+        // and keeps extra magnified tiers resident. Keep a single magnification LOD.
+        levelsOfDetailBias = 0
     }
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { super.init(coder: coder) }
@@ -55,17 +59,17 @@ nonisolated final class ReaderStripTileLayer: CATiledLayer, @unchecked Sendable 
         guard let state = snapshotLock.withLock({ snapshot }), state.size.width > 0, state.size.height > 0 else { return }
         let region = context.boundingBoxOfClipPath.intersection(CGRect(origin: .zero, size: state.size))
         guard !region.isNull, region.width > 0, region.height > 0 else { return }
-        let sx = CGFloat(state.image.width) / state.size.width
-        let sy = CGFloat(state.image.height) / state.size.height
-        let pixels = CGRect(x: region.minX * sx, y: region.minY * sy, width: region.width * sx, height: region.height * sy)
-            .integral.intersection(CGRect(x: 0, y: 0, width: state.image.width, height: state.image.height))
-        guard let tile = state.image.cropping(to: pixels) else { return }
-        let target = CGRect(x: pixels.minX / sx, y: pixels.minY / sy, width: pixels.width / sx, height: pixels.height / sy)
+        // Draw the full image once and let Core Graphics clip to the tile's dirty
+        // region. A per-tile `CGImage.cropping(to:)` allocates a fresh bitmap on every
+        // draw callback; a long strip yields many vertical tiles, so that allocation
+        // churn lands directly on the scroll hot path.
+        let fullRect = CGRect(origin: .zero, size: state.size)
         context.saveGState()
-        context.translateBy(x: target.minX, y: target.maxY)
+        context.clip(to: region)
+        context.translateBy(x: 0, y: state.size.height)
         context.scaleBy(x: 1, y: -1)
         context.interpolationQuality = .medium
-        context.draw(tile, in: CGRect(origin: .zero, size: target.size))
+        context.draw(state.image, in: fullRect)
         context.restoreGState()
     }
 }

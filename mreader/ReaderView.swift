@@ -822,6 +822,11 @@ private final class ReaderImageCache {
         let adaptiveFitWidthSizing: Bool
         let inferredAspectRatios: [URL: CGFloat]
         let unknownAdaptiveMaxPixelSize: CGFloat?
+        /// Continuous scroll is streaming reading: the user is nearly always moving, so
+        /// pausing neighbour preload while the visible page decodes starves the pipeline
+        /// and shows loading spinners during a fast scroll. When true, preload keeps one
+        /// neighbour decode running even while a foreground page is being decoded.
+        let allowConcurrentDuringForegroundLoad: Bool
     }
 
     private let cache = NSCache<NSString, UIImage>()
@@ -834,6 +839,8 @@ private final class ReaderImageCache {
     private var maximumConcurrentPreloads = 2
     private var preloadKeys: Set<String> = []
     private var desiredPreloadKeys: Set<String> = []
+    /// 最近一次 preload 请求是否允许"前台页解码时仍并行预载"（连续滚动专用）。
+    private var allowConcurrentPreloadDuringForegroundLoad = false
     /// A Set cannot represent two LocalImageViews joining the same decode. Track consumers
     /// individually so one cancelled waiter never drops protection for another active waiter.
     private var foregroundConsumers: [String: Set<UUID>] = [:]
@@ -1069,7 +1076,8 @@ private final class ReaderImageCache {
         delay: TimeInterval = 0.25,
         adaptiveFitWidthSizing: Bool = false,
         inferredAspectRatios: [URL: CGFloat] = [:],
-        unknownAdaptiveMaxPixelSize: CGFloat? = nil
+        unknownAdaptiveMaxPixelSize: CGFloat? = nil,
+        allowConcurrentDuringForegroundLoad: Bool = false
     ) {
         var seenURLs = Set<URL>()
         let uniqueURLs = urls.filter { seenURLs.insert($0).inserted }
@@ -1079,7 +1087,8 @@ private final class ReaderImageCache {
             maximumConcurrent: maximumConcurrent,
             adaptiveFitWidthSizing: adaptiveFitWidthSizing,
             inferredAspectRatios: inferredAspectRatios,
-            unknownAdaptiveMaxPixelSize: unknownAdaptiveMaxPixelSize
+            unknownAdaptiveMaxPixelSize: unknownAdaptiveMaxPixelSize,
+            allowConcurrentDuringForegroundLoad: allowConcurrentDuringForegroundLoad
         )
 
         // Leading-edge debounce: while the timer is pending, page changes replace only the
@@ -1140,6 +1149,7 @@ private final class ReaderImageCache {
 
         preloadQueue = candidates
         maximumConcurrentPreloads = max(1, request.maximumConcurrent)
+        allowConcurrentPreloadDuringForegroundLoad = request.allowConcurrentDuringForegroundLoad
         let queuedBytes = candidates.reduce(0) { $0 + $1.cost }
         MReaderLog.reader.debug(
             "decoded image preload budget=\(self.preloadBudgetBytes, privacy: .public) queuedBytes=\(queuedBytes, privacy: .public) queued=\(candidates.count, privacy: .public)"
@@ -1148,11 +1158,14 @@ private final class ReaderImageCache {
     }
 
     private func drainPreloadQueue() {
-        // Continuous scroll uses one preload at a time. When foreground consumers exist,
-        // still allow one neighbour decode so the pipeline keeps moving, but never start
-        // a second preload that could occupy both ImageIO permits and block the visible page.
+        // Paged readers stop starting new preloads while a foreground page is decoding so
+        // neighbour work never occupies both ImageIO permits and blocks the visible page.
+        // Continuous scroll is streaming reading: keeping a neighbour decode alive there
+        // prevents the pipeline from stalling and showing spinners during a fast scroll.
         while activePreloadCount < maximumConcurrentPreloads, !preloadQueue.isEmpty {
-            if hasAnyForegroundConsumers, activePreloadCount >= 1 {
+            if hasAnyForegroundConsumers,
+               !allowConcurrentPreloadDuringForegroundLoad,
+               activePreloadCount >= 1 {
                 return
             }
             let candidate = preloadQueue[0]
@@ -3008,7 +3021,7 @@ struct ReaderView: View {
             maxPixelSize: isContinuous
                 ? ReaderImageCache.fitWidthMaxPixelSize
                 : ReaderImageCache.fitScreenMaxPixelSize,
-            maximumConcurrent: isContinuous ? 1 : 2,
+            maximumConcurrent: 2,
             delay: isContinuous
                 ? ReaderPrefetchPolicy.continuousDecodedImagePreloadDelay
                 : ReaderPrefetchPolicy.pagedDecodedImagePreloadDelay,
@@ -3016,7 +3029,8 @@ struct ReaderView: View {
             inferredAspectRatios: inferredAspectRatios,
             unknownAdaptiveMaxPixelSize: isContinuous
                 ? ReaderFitWidthDecodePolicy.maximumPixelSize
-                : nil
+                : nil,
+            allowConcurrentDuringForegroundLoad: isContinuous
         )
 
         mangaVisionPreanalysisTask?.cancel()
@@ -3867,7 +3881,7 @@ struct ContinuousScrollReader: View {
                                 ),
                                 imageLoadDelay: 0,
                                 showsLoadingIndicator: page.index == currentPageIndex,
-                                retainsDecodedImage: abs(page.index - currentPageIndex) <= 3,
+                                retainsDecodedImage: abs(page.index - currentPageIndex) <= 5,
                                 isPageTapGestureEnabled: !areControlsVisible,
                                 isSingleFingerPanEnabled: ReaderGestureGate.allowsSingleFingerPan(readingMode: readingMode),
                                 onTranslationStateChange: onTranslationStateChange,
