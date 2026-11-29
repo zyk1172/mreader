@@ -237,14 +237,19 @@ final class mreaderUITests: XCTestCase {
         openReader.tap()
         let reader = element("mreader.reader.root", in: app)
         XCTAssertTrue(reader.waitForExistence(timeout: timeout))
+        let progress = app.staticTexts["mreader.reader.progress"].firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: timeout))
+        let startingPage = progress.label
         let options = XCTMeasureOptions()
         options.iterationCount = 1
         options.invocationOptions = .manuallyStop
         measure(metrics: [XCTMemoryMetric(application: app), XCTHitchMetric(application: app)], options: options) {
             // Exercise page boundaries as well as scrolling inside a single strip.
             for _ in 0..<25 { reader.swipeUp(velocity: .fast) }
+            XCTAssertNotEqual(progress.label, startingPage, "Forward swipes should cross at least one strip boundary")
             for _ in 0..<25 { reader.swipeDown(velocity: .fast) }
             stopMeasuring()
+            XCTAssertTrue(progress.wait(for: \.label, toEqual: startingPage, timeout: timeout))
             XCTAssertTrue(reader.exists)
             XCTAssertFalse(app.staticTexts["图片加载失败"].exists)
         }

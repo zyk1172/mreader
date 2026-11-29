@@ -278,19 +278,8 @@ nonisolated enum RemotePageGeometry {
               let source = CGImageSourceCreateWithData(
                 data as CFData,
                 [kCGImageSourceShouldCache: false] as CFDictionary
-              ),
-              let properties = CGImageSourceCopyPropertiesAtIndex(
-                source,
-                0,
-                [kCGImageSourceShouldCache: false] as CFDictionary
-              ) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
-              let height = properties[kCGImagePropertyPixelHeight] as? CGFloat,
-              width > 0,
-              height > 0 else {
-            return nil
-        }
-        return CGSize(width: width, height: height)
+              ) else { return nil }
+        return readerOrientedPixelSize(of: source)
     }
 }
 

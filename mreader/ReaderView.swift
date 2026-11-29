@@ -331,6 +331,13 @@ nonisolated enum ReaderContinuousScrollPolicy {
         return true
     }
 
+    static func isStaleFirstPageFrame(_ frame: CGRect, offsetFromTop: CGFloat, viewportHeight: CGFloat) -> Bool {
+        // At the end of a tall first strip, the viewport can be many screens from
+        // the top. Its first row should still start at approximately -offsetFromTop.
+        let tolerance = max(viewportHeight * 0.42, 140)
+        return offsetFromTop > tolerance && abs(frame.minY + offsetFromTop) > tolerance
+    }
+
     /// targetFrame 是目标页在 scroll coordinate-space 中的实时 frame。
     /// 只基于当前 contentOffset + 目标页实时 frame 做页内恢复，不再累计 0..<N 的估算页高。
     static func alignedContentOffsetY(
@@ -641,6 +648,10 @@ private final class ReaderImageSourceMetadataStore {
     struct Entry {
         let cacheIdentity: String
         let fileSize: Int
+
+        func cacheKey(maxPixelSize: CGFloat) -> String {
+            "\(cacheIdentity)#px=\(Int(maxPixelSize))"
+        }
     }
 
     static let shared = ReaderImageSourceMetadataStore()
@@ -810,7 +821,8 @@ private final class ReaderImageCache {
 
     private struct PreloadCandidate {
         let url: URL
-        let key: String
+        let source: ReaderImageSourceMetadataStore.Entry
+        var key: String { source.cacheKey(maxPixelSize: maxPixelSize) }
         let cost: Int
         let maxPixelSize: CGFloat
     }
@@ -907,8 +919,12 @@ private final class ReaderImageCache {
     }
 
     func cachedImage(for url: URL, maxPixelSize: CGFloat = 4096) -> UIImage? {
+        cachedImage(for: ReaderImageSourceMetadataStore.shared.entry(for: url), maxPixelSize: maxPixelSize)
+    }
+
+    private func cachedImage(for source: ReaderImageSourceMetadataStore.Entry, maxPixelSize: CGFloat) -> UIImage? {
         for tier in resolutionTiers where tier >= maxPixelSize {
-            if let image = cache.object(forKey: cacheKey(for: url, maxPixelSize: tier) as NSString) {
+            if let image = cache.object(forKey: source.cacheKey(maxPixelSize: tier) as NSString) {
                 return image
             }
         }
@@ -916,9 +932,11 @@ private final class ReaderImageCache {
     }
 
     /// 返回 ≥ 请求分辨率且在途的 task 对应 cacheKey（项11：让低分辨率请求 join 高分辨率在途任务）。
-    private func inFlightKeySatisfying(url: URL, maxPixelSize: CGFloat) -> String? {
-        for tier in resolutionTiers where tier >= maxPixelSize {
-            let key = cacheKey(for: url, maxPixelSize: tier)
+    private func inFlightKeySatisfying(source: ReaderImageSourceMetadataStore.Entry, maxPixelSize: CGFloat) -> String? {
+        let requestedKey = source.cacheKey(maxPixelSize: maxPixelSize)
+        if inFlightLoads[requestedKey]?.canJoin == true { return requestedKey }
+        for tier in resolutionTiers where tier > maxPixelSize {
+            let key = source.cacheKey(maxPixelSize: tier)
             if inFlightLoads[key]?.canJoin == true {
                 return key
             }
@@ -1012,23 +1030,19 @@ private final class ReaderImageCache {
 
     func loadImage(for url: URL, maxPixelSize: CGFloat = 4096) async -> UIImage? {
         // 跨分辨率复用：已有更高分辨率缓存（如 8192）时，低分辨率请求（如 4096）直接复用（项11）
-        if let cached = cachedImage(for: url, maxPixelSize: maxPixelSize) {
+        let source = ReaderImageSourceMetadataStore.shared.entry(for: url)
+        if let cached = cachedImage(for: source, maxPixelSize: maxPixelSize) {
             return cached
         }
         let epoch = generation
-        let key = cacheKey(for: url, maxPixelSize: maxPixelSize)
-        if let existingTask = inFlightLoads[key], existingTask.canJoin {
-            let image = await awaitForegroundTask(existingTask, key: key, epoch: epoch)
-            return epoch == generation && !Task.isCancelled ? image : nil
-        }
-        // 加入更高分辨率的在途解码任务，避免同时双解码
-        if let higherKey = inFlightKeySatisfying(url: url, maxPixelSize: maxPixelSize),
-           let existingTask = inFlightLoads[higherKey], existingTask.canJoin {
-            let image = await awaitForegroundTask(existingTask, key: higherKey, epoch: epoch)
+        if let existingKey = inFlightKeySatisfying(source: source, maxPixelSize: maxPixelSize),
+           let entry = inFlightLoads[existingKey] {
+            let image = await awaitForegroundTask(entry, key: existingKey, epoch: epoch)
             return epoch == generation && !Task.isCancelled ? image : nil
         }
 
-        let estimatedCost = estimatedDecodedCost(for: url, maxPixelSize: maxPixelSize)
+        let key = source.cacheKey(maxPixelSize: maxPixelSize)
+        let estimatedCost = estimatedDecodedCost(for: url, source: source, maxPixelSize: maxPixelSize)
         applyDynamicMemoryLimit()
         let task = Task.detached(priority: .userInitiated) {
             await loadForegroundReaderImage(from: url, maxPixelSize: maxPixelSize)
@@ -1046,7 +1060,6 @@ private final class ReaderImageCache {
                 inFlightLoads[key] = nil
                 preloadKeys.remove(key)
             }
-            drainPreloadQueue()
         }
 
         // clearMemoryCache() may have advanced generation and a new Reader may already own
@@ -1059,6 +1072,7 @@ private final class ReaderImageCache {
             // an immediate duplicate decode on the next page update.
             cache.setObject(image, forKey: key as NSString, cost: image.cacheCost)
         }
+        drainPreloadQueue()
         return Task.isCancelled ? nil : image
     }
 
@@ -1114,50 +1128,46 @@ private final class ReaderImageCache {
                 unknownMaxPixelSize: request.unknownAdaptiveMaxPixelSize
             )
         }
-        let desiredKeys = Set(request.urls.map {
-            cacheKey(for: $0, maxPixelSize: requestedSize(for: $0))
+        // Resolving an archive/PDF revision can stat its file. Share one snapshot
+        // across all resolution-tier lookups for this page in the same window.
+        let candidates = request.urls.map { url in
+            let source = ReaderImageSourceMetadataStore.shared.entry(for: url)
+            let size = requestedSize(for: url)
+            return PreloadCandidate(
+                url: url,
+                source: source,
+                cost: estimatedDecodedCost(for: url, source: source, maxPixelSize: size),
+                maxPixelSize: size
+            )
+        }
+        desiredPreloadKeys = Set(candidates.map { candidate in
+            inFlightKeySatisfying(source: candidate.source, maxPixelSize: candidate.maxPixelSize) ?? candidate.key
         })
-        desiredPreloadKeys = desiredKeys
-        for staleKey in preloadKeys.subtracting(desiredKeys) {
+        for staleKey in preloadKeys.subtracting(desiredPreloadKeys) {
             guard !hasForegroundConsumer(for: staleKey) else { continue }
             inFlightLoads[staleKey]?.task.cancel()
         }
 
-        let candidates = request.urls
-            .map { url in
-                let requestedMaxPixelSize = requestedSize(for: url)
-                return PreloadCandidate(
-                    url: url,
-                    key: cacheKey(for: url, maxPixelSize: requestedMaxPixelSize),
-                    cost: estimatedDecodedCost(for: url, maxPixelSize: requestedMaxPixelSize),
-                    maxPixelSize: requestedMaxPixelSize
-                )
-            }
-            .filter {
-                cachedImage(for: $0.url, maxPixelSize: $0.maxPixelSize) == nil
-                    && inFlightKeySatisfying(url: $0.url, maxPixelSize: $0.maxPixelSize) == nil
-            }
-
-        preloadQueue = candidates
+        preloadQueue = candidates.filter {
+            cachedImage(for: $0.source, maxPixelSize: $0.maxPixelSize) == nil
+                && inFlightKeySatisfying(source: $0.source, maxPixelSize: $0.maxPixelSize) == nil
+        }
         maximumConcurrentPreloads = max(1, request.maximumConcurrent)
-        let queuedBytes = candidates.reduce(0) { $0 + $1.cost }
+        let queuedBytes = preloadQueue.reduce(0) { $0 + $1.cost }
         MReaderLog.reader.debug(
-            "decoded image preload budget=\(self.preloadBudgetBytes, privacy: .public) queuedBytes=\(queuedBytes, privacy: .public) queued=\(candidates.count, privacy: .public)"
+            "decoded image preload budget=\(self.preloadBudgetBytes, privacy: .public) queuedBytes=\(queuedBytes, privacy: .public) queued=\(self.preloadQueue.count, privacy: .public)"
         )
         drainPreloadQueue()
     }
 
     private func drainPreloadQueue() {
-        // Continuous scroll uses one preload at a time. When foreground consumers exist,
-        // still allow one neighbour decode so the pipeline keeps moving, but never start
-        // a second preload that could occupy both ImageIO permits and block the visible page.
-        while activePreloadCount < maximumConcurrentPreloads, !preloadQueue.isEmpty {
-            if hasAnyForegroundConsumers, activePreloadCount >= 1 {
-                return
-            }
+        // Two neighbours may start while idle. With foreground demand, leave the
+        // second ImageIO permit available when admitting new preloads.
+        let limit = hasAnyForegroundConsumers ? 1 : maximumConcurrentPreloads
+        while activePreloadCount < limit, !preloadQueue.isEmpty {
             let candidate = preloadQueue[0]
-            guard cache.object(forKey: candidate.key as NSString) == nil,
-                  inFlightLoads[candidate.key]?.canJoin != true else {
+            guard cachedImage(for: candidate.source, maxPixelSize: candidate.maxPixelSize) == nil,
+                  inFlightKeySatisfying(source: candidate.source, maxPixelSize: candidate.maxPixelSize) == nil else {
                 preloadQueue.removeFirst()
                 continue
             }
@@ -1231,12 +1241,9 @@ private final class ReaderImageCache {
         shared.clearMemoryCache()
     }
 
-    private func cacheKey(for url: URL, maxPixelSize: CGFloat) -> String {
-        let metadata = ReaderImageSourceMetadataStore.shared.entry(for: url)
-        return "\(metadata.cacheIdentity)#px=\(Int(maxPixelSize))"
-    }
-
-    private func estimatedDecodedCost(for url: URL, maxPixelSize: CGFloat) -> Int {
+    private func estimatedDecodedCost(
+        for url: URL, source: ReaderImageSourceMetadataStore.Entry, maxPixelSize: CGFloat
+    ) -> Int {
         if let pixelSize = PageGeometryStore.shared.size(for: url),
            pixelSize.width > 0,
            pixelSize.height > 0 {
@@ -1245,21 +1252,14 @@ private final class ReaderImageCache {
         }
         if ComicManager.isLocalPageURL(url) {
             // 估算阶段不能再次解压 CBZ；优先使用已经登记的几何信息，未知时采用保守预算。
-            if let pixelSize = PageGeometryStore.shared.size(for: url),
-               pixelSize.width > 0,
-               pixelSize.height > 0 {
-                let scale = min(1, maxPixelSize / max(pixelSize.width, pixelSize.height))
-                return max(1, Int(pixelSize.width * scale * pixelSize.height * scale * 4))
-            }
             return max(12 * 1024 * 1024, Int(maxPixelSize * maxPixelSize * 0.55))
         }
         if RemotePageLoader.isRemotePageURL(url) {
             return Int(maxPixelSize * maxPixelSize * 0.55)
         }
-        let fileSize = ReaderImageSourceMetadataStore.shared.entry(for: url).fileSize
         // Geometry is registered after the first decode. Before then, avoid synchronous
         // ImageIO property reads on MainActor and use a conservative compressed-size estimate.
-        return max(fileSize * 6, 12 * 1024 * 1024)
+        return max(source.fileSize * 6, 12 * 1024 * 1024)
     }
 }
 
@@ -1281,7 +1281,7 @@ nonisolated private func loadForegroundReaderImage(from url: URL, maxPixelSize: 
     return Task.isCancelled ? nil : image
 }
 
-nonisolated private func decodeReaderImage(from url: URL, maxPixelSize: CGFloat) async -> UIImage? {
+nonisolated func decodeReaderImage(from url: URL, maxPixelSize: CGFloat) async -> UIImage? {
     let remoteData: Data?
     if RemotePageLoader.isRemotePageURL(url) {
         remoteData = await RemotePageLoader.imageData(forRemotePageURL: url)
@@ -1293,7 +1293,7 @@ nonisolated private func decodeReaderImage(from url: URL, maxPixelSize: CGFloat)
         await readerImageDecodeLimiter.release()
         return nil
     }
-    let image = autoreleasepool { () -> UIImage? in
+    let decoded = autoreleasepool { () -> (image: UIImage, sourceSize: CGSize?)? in
         let source: CGImageSource?
         if ComicManager.isLocalPageURL(url), let data = ComicManager.imageData(forArchivePageURL: url) {
             source = CGImageSourceCreateWithData(data as CFData, nil)
@@ -1311,7 +1311,7 @@ nonisolated private func decodeReaderImage(from url: URL, maxPixelSize: CGFloat)
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
         if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-            return UIImage(cgImage: cgImage)
+            return (UIImage(cgImage: cgImage), readerOrientedPixelSize(of: source))
         }
         return nil
     }
@@ -1320,37 +1320,39 @@ nonisolated private func decodeReaderImage(from url: URL, maxPixelSize: CGFloat)
         return nil
     }
     await readerImageDecodeLimiter.release()
-    if let image {
-        let pixelSize = CGSize(
-            width: image.size.width * image.scale,
-            height: image.size.height * image.scale
-        )
-        await MainActor.run { PageGeometryStore.shared.setSize(pixelSize, for: url) }
+    // The geometry store also estimates future decode costs. A 640px progress
+    // thumbnail must not replace the dimensions of an 8192px source strip.
+    if let sourceSize = decoded?.sourceSize {
+        await MainActor.run { PageGeometryStore.shared.setSize(sourceSize, for: url) }
     }
-    return image
+    return decoded?.image
 }
 
 nonisolated private func imagePixelSize(from data: Data) -> CGSize? {
     guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
         return nil
     }
-    return imagePixelSize(from: source)
+    return readerOrientedPixelSize(of: source)
 }
 
 nonisolated private func imagePixelSize(from url: URL) -> CGSize? {
     guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
         return nil
     }
-    return imagePixelSize(from: source)
+    return readerOrientedPixelSize(of: source)
 }
 
-nonisolated private func imagePixelSize(from source: CGImageSource) -> CGSize? {
+nonisolated func readerOrientedPixelSize(of source: CGImageSource) -> CGSize? {
     guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary) as? [CFString: Any],
           let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
           let height = properties[kCGImagePropertyPixelHeight] as? CGFloat,
           width > 0,
           height > 0 else {
         return nil
+    }
+    // Match kCGImageSourceCreateThumbnailWithTransform, including mirrored rotations.
+    if let orientation = properties[kCGImagePropertyOrientation] as? Int, (5...8).contains(orientation) {
+        return CGSize(width: height, height: width)
     }
     return CGSize(width: width, height: height)
 }
@@ -3008,7 +3010,7 @@ struct ReaderView: View {
             maxPixelSize: isContinuous
                 ? ReaderImageCache.fitWidthMaxPixelSize
                 : ReaderImageCache.fitScreenMaxPixelSize,
-            maximumConcurrent: isContinuous ? 1 : 2,
+            maximumConcurrent: 2,
             delay: isContinuous
                 ? ReaderPrefetchPolicy.continuousDecodedImagePreloadDelay
                 : ReaderPrefetchPolicy.pagedDecodedImagePreloadDelay,
@@ -3552,7 +3554,7 @@ nonisolated enum ReaderVisiblePageDetector {
     static func visiblePageIndex(frames: [Int: CGRect], viewport: CGRect) -> Int? {
         guard !frames.isEmpty, viewport.width > 0, viewport.height > 0 else { return nil }
         let viewportCenterY = viewport.midY
-        let candidates = frames.compactMap { index, frame -> (index: Int, visibleArea: CGFloat, centerDistance: CGFloat)? in
+        let candidates = frames.lazy.compactMap { index, frame -> (index: Int, visibleArea: CGFloat, centerDistance: CGFloat)? in
             let intersection = frame.intersection(viewport)
             guard !intersection.isNull, intersection.width > 1, intersection.height > 1 else { return nil }
             return (
@@ -3747,15 +3749,14 @@ private final class ReaderScrollPageMetricsStore {
 private final class ReaderScrollRuntimeState {
     var lastStepTime = Date.distantPast
     var visiblePageUpdateWorkItem: DispatchWorkItem?
-    var scrollIdleWorkItem: DispatchWorkItem?
+    var scrollIdleTimer: DispatchSourceTimer?
     var lastStableContentOffsetY: CGFloat = 0
-    var lastPageFrameCommitDate = Date.distantPast
 
     func cancelScheduledWork() {
         visiblePageUpdateWorkItem?.cancel()
         visiblePageUpdateWorkItem = nil
-        scrollIdleWorkItem?.cancel()
-        scrollIdleWorkItem = nil
+        scrollIdleTimer?.cancel()
+        scrollIdleTimer = nil
     }
 }
 
@@ -3907,6 +3908,13 @@ struct ContinuousScrollReader: View {
                         }
                     },
                     onScroll: {
+                        // A fast reverse flick can reach the top between visibility samples.
+                        // Record that the offset came from the user before deceleration ends.
+                        if let scrollView,
+                           scrollView.isDragging || scrollView.isDecelerating,
+                           scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 2 {
+                            runtimeState.lastStableContentOffsetY = scrollView.contentOffset.y
+                        }
                         scheduleVisiblePageUpdate(delay: 0.04)
                         scheduleScrollIdleProgressCommit()
                     }
@@ -3927,12 +3935,8 @@ struct ContinuousScrollReader: View {
                     scheduleVisiblePageUpdate(delay: 0.02)
                 }
                 .onPreferenceChange(PageFramePreferenceKey.self) { frames in
-                    let now = Date()
-                    guard pageMetrics.frames != frames else { return }
-                    guard !didRestorePosition || now.timeIntervalSince(runtimeState.lastPageFrameCommitDate) >= 0.08 else {
-                        return
-                    }
-                    runtimeState.lastPageFrameCommitDate = now
+                    // Keep the final layout sample even when a visible-page update is
+                    // already scheduled. The store doesn't invalidate the view.
                     pageMetrics.frames = frames
                     scheduleVisiblePageUpdate(delay: 0.04)
                 }
@@ -4094,13 +4098,20 @@ struct ContinuousScrollReader: View {
     }
 
     private func scheduleScrollIdleProgressCommit(delay: TimeInterval = 0.45) {
-        runtimeState.scrollIdleWorkItem?.cancel()
-        let workItem = DispatchWorkItem {
-            runtimeState.scrollIdleWorkItem = nil
+        let deadline = DispatchTime.now() + delay
+        if let timer = runtimeState.scrollIdleTimer {
+            timer.schedule(deadline: deadline)
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler {
+            runtimeState.scrollIdleTimer?.cancel()
+            runtimeState.scrollIdleTimer = nil
             updateCurrentPageFromVisibleFrames(forceNotifyProgress: true)
         }
-        runtimeState.scrollIdleWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        runtimeState.scrollIdleTimer = timer
+        timer.schedule(deadline: deadline)
+        timer.activate()
     }
 
     private func updateCurrentPageFromViewport(
@@ -4145,10 +4156,12 @@ struct ContinuousScrollReader: View {
 
         if visiblePageIndex == 0,
            currentPageIndex > 0,
+           let firstFrame = frames[0],
            let scrollView {
-            let minOffsetY = -scrollView.adjustedContentInset.top
-            let isStillBelowTop = scrollView.contentOffset.y > minOffsetY + max(visibleSize.height * 0.42, 140)
-            if isStillBelowTop {
+            let offsetFromTop = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+            if ReaderContinuousScrollPolicy.isStaleFirstPageFrame(
+                firstFrame, offsetFromTop: offsetFromTop, viewportHeight: visibleSize.height
+            ) {
                 MReaderLog.reader.debug(
                     "scroll ignored stale page-zero frame current=\(currentPageIndex, privacy: .public) offsetY=\(Int(scrollView.contentOffset.y), privacy: .public) frames=\(frames.count, privacy: .public)"
                 )
@@ -4197,9 +4210,10 @@ struct ContinuousScrollReader: View {
     private func placeholderHeight(for url: URL, pageIndex: Int, viewport: CGSize) -> CGFloat {
         let store = PageGeometryStore.shared
         let fallbackRatio: CGFloat = 1.35
-        let ratio = store.aspectRatio(for: url)
-            ?? store.neighbouringAspectRatio(forPageIndex: pageIndex, among: pages)
-            ?? fallbackRatio
+        if let ratio = store.aspectRatio(for: url), viewport.width > 1 {
+            return max(1, viewport.width * ratio)
+        }
+        let ratio = store.neighbouringAspectRatio(forPageIndex: pageIndex, among: pages) ?? fallbackRatio
         return max(viewport.height, viewport.width * max(ratio, 0.2))
     }
 
@@ -6322,7 +6336,7 @@ struct LocalImageView: View {
                 .scaledToFit()
         case .fitWidth:
             if let cgImage = image.cgImage, image.size.height / max(image.size.width, 1) >= 3 {
-                ReaderStripTiles(image: cgImage)
+                ReaderStripTiles(image: cgImage, isZoomed: isZoomedIn)
                     .frame(width: max(viewportWidth, 1), height: displayHeight(for: image))
             } else {
                 Image(uiImage: image)
