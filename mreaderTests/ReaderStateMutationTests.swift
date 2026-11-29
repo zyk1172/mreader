@@ -23,6 +23,21 @@ final class ReaderStateMutationTests: XCTestCase {
         XCTAssertTrue(ReaderGestureGate.allowsSingleFingerPan(readingMode: .guidedPanel))
     }
 
+    func testStripOffersMagnifiedTilesOnlyWhileZoomed() throws {
+        let size = CGSize(width: 30, height: 120)
+        let strip = ReaderStripTileView(frame: CGRect(origin: .zero, size: size))
+        let layer = try XCTUnwrap(strip.layer as? ReaderStripTileLayer)
+        let image = try XCTUnwrap(UIGraphicsImageRenderer(size: size).image { context in
+            context.fill(CGRect(origin: .zero, size: size))
+        }.cgImage)
+        strip.setImage(image, isZoomed: false)
+        XCTAssertEqual(layer.levelsOfDetailBias, 0)
+        strip.setImage(image, isZoomed: true)
+        XCTAssertEqual(layer.levelsOfDetailBias, 2)
+        strip.setImage(image, isZoomed: false)
+        XCTAssertEqual(layer.levelsOfDetailBias, 0)
+    }
+
     func testContinuousScrollRejectsImplausibleRestoreJump() {
         XCTAssertFalse(
             ReaderContinuousScrollPolicy.shouldAcceptVisiblePage(

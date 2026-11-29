@@ -6336,7 +6336,7 @@ struct LocalImageView: View {
                 .scaledToFit()
         case .fitWidth:
             if let cgImage = image.cgImage, image.size.height / max(image.size.width, 1) >= 3 {
-                ReaderStripTiles(image: cgImage)
+                ReaderStripTiles(image: cgImage, isZoomed: isZoomedIn)
                     .frame(width: max(viewportWidth, 1), height: displayHeight(for: image))
             } else {
                 Image(uiImage: image)

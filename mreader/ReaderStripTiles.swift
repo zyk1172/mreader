@@ -6,14 +6,25 @@ import UIKit
 /// compositor tiles are allocated for a long strip, avoiding one giant texture.
 struct ReaderStripTiles: UIViewRepresentable {
     let image: CGImage
+    let isZoomed: Bool
+
     func makeUIView(context: Context) -> ReaderStripTileView { ReaderStripTileView() }
-    func updateUIView(_ view: ReaderStripTileView, context: Context) { view.setImage(image) }
+    func updateUIView(_ view: ReaderStripTileView, context: Context) {
+        view.setImage(image, isZoomed: isZoomed)
+    }
 }
 
 final class ReaderStripTileView: UIView {
     override class var layerClass: AnyClass { ReaderStripTileLayer.self }
     private var image: CGImage?
-    func setImage(_ image: CGImage) {
+    func setImage(_ image: CGImage, isZoomed: Bool) {
+        if let tiledLayer = layer as? ReaderStripTileLayer {
+            let bias = isZoomed ? 2 : 0
+            if tiledLayer.levelsOfDetailBias != bias {
+                tiledLayer.levelsOfDetailBias = bias
+                tiledLayer.setNeedsDisplay()
+            }
+        }
         guard self.image !== image else { return }
         self.image = image
         updateSnapshot()
@@ -37,8 +48,7 @@ nonisolated final class ReaderStripTileLayer: CATiledLayer, @unchecked Sendable 
         super.init()
         tileSize = CGSize(width: 512, height: 512)
         levelsOfDetail = 1
-        // Fit-width pages still support pinch zoom.
-        levelsOfDetailBias = 2
+        levelsOfDetailBias = 0
     }
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { super.init(coder: coder) }

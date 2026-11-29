@@ -12,7 +12,7 @@
 
 | 原建议 | 代码核对与处理 |
 | --- | --- |
-| 1、2 · 取消放大层级、改画整图 | 条漫仍挂有双指缩放手势，最高 5×。保留放大层级与原有子图绘制。上调 LOD 会让图层支持相应放大倍率，首帧实际请求哪些 tile 需要运行时观测。子图保留对原图的引用，不能据此推导每次都会复制像素。[Apple · CATiledLayer](https://developer.apple.com/documentation/quartzcore/catiledlayer/levelsofdetailbias) · [Apple · CGImage 裁剪](https://developer.apple.com/documentation/coregraphics/cgimage/cropping%28to%3A%29) |
+| 1、2 · 取消放大层级、改画整图 | 条漫仍挂有双指缩放手势，最高 5×。常规宽度下使用基础层级，仅捏合放大时启用额外层级，恢复原大后关闭。保留原有子图绘制。上调 LOD 会让图层支持相应放大倍率，首帧实际请求哪些 tile 需要运行时观测。子图保留对原图的引用，不能据此推导每次都会复制像素。[Apple · CATiledLayer](https://developer.apple.com/documentation/quartzcore/catiledlayer/levelsofdetailbias) · [Apple · CGImage 裁剪](https://developer.apple.com/documentation/coregraphics/cgimage/cropping%28to%3A%29) |
 | 3 · 增加预载并发 | 空闲时最多启动两项预载。有前台请求时最多准入一项邻页预载，已进入 ImageIO 的任务自然完成。候选排队后若已有足够清晰的缓存或在途任务，则复用它。一次预载窗口内每页只解析一次源文件标识，减少主线程反复查询压缩包或 PDF 文件属性。 |
 | 4 · 扩大保留窗口 | 保留当前页前后各三页的视图持图范围。放开到五页也会让更多视图具备主动加载图片的资格。超出范围后仍可命中按字节预算管理的图片缓存。 |
 | 5 · 降低未知页面的解码上限 | 现有实现已优先采用本页尺寸、其次采用邻页比例，均缺失时保留 8192 上限。修正了缩略图解码后把小图尺寸写回页面几何的问题，预载估算和占位高度使用应用旋转方向后的原始像素尺寸。 |
