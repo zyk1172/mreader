@@ -1435,11 +1435,8 @@ class ComicManager {
                     guard accumulated.count + chunk.count <= 1_024 * 1_024 else { throw ProbeStop.prefixLimit }
                     accumulated.append(chunk)
                     CGImageSourceUpdateData(source, accumulated as CFData, false)
-                    if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                       let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
-                       let height = properties[kCGImagePropertyPixelHeight] as? CGFloat,
-                       width > 0, height > 0 {
-                        throw ProbeStop.found(CGSize(width: width, height: height))
+                    if let size = readerOrientedPixelSize(of: source) {
+                        throw ProbeStop.found(size)
                     }
                 }
             } catch ProbeStop.found(let size) { return size }

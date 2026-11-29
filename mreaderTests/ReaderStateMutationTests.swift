@@ -1,3 +1,5 @@
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 import UIKit
 @testable import mreader
@@ -58,6 +60,16 @@ final class ReaderStateMutationTests: XCTestCase {
                 isUserInteracting: true
             )
         )
+    }
+
+    func testReturningToLowerPanelsOfFirstStripAcceptsOnlyCurrentFrame() {
+        let firstPage = CGRect(x: 0, y: -8_000, width: 390, height: 9_000)
+        XCTAssertFalse(ReaderContinuousScrollPolicy.isStaleFirstPageFrame(
+            firstPage, offsetFromTop: 8_000, viewportHeight: 844
+        ))
+        XCTAssertTrue(ReaderContinuousScrollPolicy.isStaleFirstPageFrame(
+            firstPage.offsetBy(dx: 0, dy: 8_000), offsetFromTop: 8_000, viewportHeight: 844
+        ))
     }
 
     func testContinuousScrollRestoreUsesTargetFrameRelativeOffset() {
@@ -194,6 +206,31 @@ final class ReaderStateMutationTests: XCTestCase {
         let size = try XCTUnwrap(RemotePageGeometry.pixelSize(from: data))
         XCTAssertEqual(size.width, 10, accuracy: 0.001)
         XCTAssertEqual(size.height, 20, accuracy: 0.001)
+    }
+
+    func testThumbnailDecodeKeepsOrientedSourceGeometryForStripBudgetAndLayout() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 800, height: 100), format: format)
+        let source = try XCTUnwrap(renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 800, height: 100))
+        }.cgImage)
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, source, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let expectedSize = CGSize(width: 100, height: 800)
+        XCTAssertEqual(RemotePageGeometry.pixelSize(from: data as Data), expectedSize)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+        try (data as Data).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        for tier: CGFloat in [320, 80] {
+            let image = await decodeReaderImage(from: url, maxPixelSize: tier)
+            XCTAssertEqual(image?.size, CGSize(width: tier / 8, height: tier))
+            XCTAssertEqual(PageGeometryStore.shared.size(for: url), expectedSize)
+        }
     }
 
     func testDoublePageGateRequiresEveryPageToLeaveZoom() {
