@@ -648,3 +648,4 @@
 "comic.lockScope" = "阅读和查看翻译任务需要设备认证。锁定期间，对白搜索、文件预览和分享会隐藏这本书。";
 "reader.nextNeedsConnection" = "需连接服务器";
 "reader.translationRoute.appleReview" = "识别校对会把页面图像发送给 %@。";
+"import.unreadablePDFPage" = "无法打开 PDF 的第 %d 页。请先在文件 App 中检查该页，再重新导入。";

@@ -1409,6 +1409,8 @@ struct ReaderView: View {
     @State private var ocrMagnifyRequestID = UUID()
     @State private var isOCRMagnificationVisible = false
     @State private var pageTurnDirection = 1
+    @State private var guidedPanelKeyboardTurn: ReaderKeyboardTurn?
+    @State private var atFinalGuidedPanel = false
     @State private var jumpPageText = ""
     @State private var scrollJumpRequestID = UUID()
     @State private var didRecordReaderOpen = false
@@ -1452,6 +1454,7 @@ struct ReaderView: View {
 
     private var isOnLastPage: Bool {
         guard !manager.pages.isEmpty else { return false }
+        if readingMode == .guidedPanel { return atFinalGuidedPanel }
         let visibleEnd = readingMode == .doublePage ? currentPageIndex - currentPageIndex % 2 + 1 : currentPageIndex
         return visibleEnd >= manager.pages.count - 1
     }
@@ -1585,6 +1588,8 @@ struct ReaderView: View {
                     pages: manager.pages,
                     currentPageIndex: $currentPageIndex,
                     readingDirection: guidedPanelReadingDirection,
+                    keyboardTurn: guidedPanelKeyboardTurn,
+                    atFinalPanel: $atFinalGuidedPanel,
                     comic: comic,
                     translateRequestID: translateRequestID,
                     ocrMagnifyRequestID: ocrMagnifyRequestID,
@@ -1684,7 +1689,7 @@ struct ReaderView: View {
                 },
                 onCancel: {
                     guard !isDismissAnimating else { return }
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84)) {
                         dismissGestureProgress = 0
                     }
                 },
@@ -1831,9 +1836,12 @@ struct ReaderView: View {
             if press.key == .escape {
                 if showControls { hideControls() } else { dismiss() }
             } else {
-                guard readingMode != .guidedPanel else { return .ignored }
-                let forward = press.key == .space || ((press.key == .leftArrow) == horizontalControlsAreRTL)
-                if readingMode == .continuousScroll || readingMode == .infiniteScroll {
+                let advancesFromLeft = readingMode == .guidedPanel
+                    ? guidedPanelReadingDirection == .rightToLeft : horizontalControlsAreRTL
+                let forward = press.key == .space || ((press.key == .leftArrow) == advancesFromLeft)
+                if readingMode == .guidedPanel {
+                    guidedPanelKeyboardTurn = ReaderKeyboardTurn(forward: forward)
+                } else if readingMode == .continuousScroll || readingMode == .infiniteScroll {
                     jumpToPageIndex(currentPageIndex + (forward ? 1 : -1), dismissSettings: false)
                 } else if forward {
                     nextContainerPage()
@@ -3442,6 +3450,11 @@ nonisolated enum BurnInProtectionPolicy {
     static let timeout: TimeInterval = 4 * 60 * 60
 }
 
+private struct ReaderKeyboardTurn: Equatable {
+    let id = UUID()
+    let forward: Bool
+}
+
 nonisolated enum PageTurnPolicy {
     static func leftSideAdvances(vertical: Bool, rtl: Bool) -> Bool {
         !vertical && rtl
@@ -4490,12 +4503,14 @@ private struct GuidedPanelPageTransitionTarget {
     let image: UIImage
 }
 
-struct GuidedPanelReader: View {
+private struct GuidedPanelReader: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let pages: [ComicPage]
     @Binding var currentPageIndex: Int
     let readingDirection: ReadingDirection
+    let keyboardTurn: ReaderKeyboardTurn?
+    @Binding var atFinalPanel: Bool
     let comic: ComicBook
     let translateRequestID: UUID
     let ocrMagnifyRequestID: UUID
@@ -4635,15 +4650,24 @@ struct GuidedPanelReader: View {
                     .onEnded { value in
                         guard !areControlsVisible, !isPanelTransitioning else { return }
 
+                        let leftAdvances = PageTurnPolicy.leftSideAdvances(vertical: false, rtl: readingDirection == .rightToLeft)
                         if value.location.x < proxy.size.width * 0.35 {
-                            previousPanel()
+                            if leftAdvances { nextPanel() } else { previousPanel() }
                         } else if value.location.x > proxy.size.width * 0.65 {
-                            nextPanel()
+                            if leftAdvances { previousPanel() } else { nextPanel() }
                         }
                     }
             )
         }
+        .onChange(of: keyboardTurn) { _, turn in
+            guard let turn else { return }
+            if turn.forward { nextPanel() } else { previousPanel() }
+        }
+        .onChange(of: showsLastPanel, initial: true) { _, isLast in
+            atFinalPanel = isLast
+        }
         .onDisappear {
+            atFinalPanel = false
             panelMotionTask?.cancel()
             panelMotionTask = nil
             pageBoundaryPreparationTask?.cancel()
@@ -4924,6 +4948,12 @@ struct GuidedPanelReader: View {
         }
     }
 
+    private var showsLastPanel: Bool {
+        !isDetecting && !pages.isEmpty &&
+            currentPageIndex == pages.count - 1 &&
+            panelIndex + 1 >= max(layout?.panels.count ?? 1, 1)
+    }
+
     private func nextPanel() {
         guard !isDetecting, !isPanelTransitioning else { return }
         let count = max(layout?.panels.count ?? 1, 1)
@@ -4933,6 +4963,7 @@ struct GuidedPanelReader: View {
             moveToPage(currentPageIndex + 1, enterAtLastPanel: false)
         } else {
             HapticManager.shared.play(.warning)
+            onShowControls()
         }
     }
 

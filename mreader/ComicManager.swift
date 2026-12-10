@@ -383,12 +383,23 @@ class ComicManager {
         return nil
     }
 
+    nonisolated private struct PDFImportPageError: LocalizedError {
+        let pageNumber: Int
+
+        var errorDescription: String? { "import.unreadablePDFPage".localizedFormat(pageNumber) }
+    }
+
     nonisolated static func importPDF(_ url: URL, destinationRoot: URL?) throws -> ImportResult {
         let access = SecurityScopedResource(url: url)
         defer { access.stop() }
         guard let document = PDFDocument(url: url), !document.isLocked,
-              document.pageCount > 0, document.page(at: 0) != nil else {
+              document.pageCount > 0 else {
             throw CocoaError(.fileReadCorruptFile)
+        }
+        for index in 0..<document.pageCount {
+            guard autoreleasepool(invoking: { document.page(at: index) != nil }) else {
+                throw PDFImportPageError(pageNumber: index + 1)
+            }
         }
         guard let result = try withLibraryWriteAccess(destinationRoot: destinationRoot, { root in
             let source = url.standardizedFileURL

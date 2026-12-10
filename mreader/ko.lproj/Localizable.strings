@@ -648,3 +648,4 @@
 "comic.lockScope" = "읽기와 번역 작업에는 기기 인증이 필요합니다. 잠긴 동안 대사 검색, 미리보기 및 공유에서 책을 숨깁니다.";
 "reader.nextNeedsConnection" = "서버 연결 필요";
 "reader.translationRoute.appleReview" = "인식 확인을 위해 페이지 이미지를 %@에 보냅니다.";
+"import.unreadablePDFPage" = "PDF의 %d페이지를 열 수 없습니다. 파일 앱에서 해당 페이지를 확인하고 다시 가져오세요.";

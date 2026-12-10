@@ -648,3 +648,4 @@
 "comic.lockScope" = "Reading and opening translation tasks require device authentication. Dialogue search, file preview and sharing hide this book while locked.";
 "reader.nextNeedsConnection" = "Server connection needed";
 "reader.translationRoute.appleReview" = "OCR review sends this page image to %@.";
+"import.unreadablePDFPage" = "Could not open PDF page %d. Check that page in Files and try importing again.";

@@ -648,3 +648,4 @@
 "comic.lockScope" = "閲覧と翻訳タスクには端末認証が必要です。ロック中はセリフ検索、プレビュー、共有から作品が非表示になります。";
 "reader.nextNeedsConnection" = "サーバー接続が必要";
 "reader.translationRoute.appleReview" = "認識結果の確認用にページ画像を %@ に送信します。";
+"import.unreadablePDFPage" = "PDF の %d ページを開けません。ファイルアプリで確認してから取り込み直してください。";
