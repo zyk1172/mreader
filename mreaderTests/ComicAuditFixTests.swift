@@ -25,6 +25,14 @@ struct ComicAuditFixTests {
     }
 
     @Test
+    func doublePageCompletionUsesTheWholeVisibleSpread() {
+        #expect(ReaderProgressPolicy.furthestVisiblePageIndex(from: 4, pageCount: 6, isDoublePage: true) == 5)
+        #expect(ReaderProgressPolicy.furthestVisiblePageIndex(from: 5, pageCount: 6, isDoublePage: true) == 5)
+        #expect(ReaderProgressPolicy.furthestVisiblePageIndex(from: 4, pageCount: 5, isDoublePage: true) == 4)
+        #expect(ReaderProgressPolicy.furthestVisiblePageIndex(from: 4, pageCount: 6, isDoublePage: false) == 4)
+    }
+
+    @Test
     func corruptPDFImportReportsFailure() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Unreadable-\(UUID()).pdf")
         try Data("Unreadable PDF".utf8).write(to: url)

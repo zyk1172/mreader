@@ -1455,8 +1455,15 @@ struct ReaderView: View {
     private var isOnLastPage: Bool {
         guard !manager.pages.isEmpty else { return false }
         if readingMode == .guidedPanel { return atFinalGuidedPanel }
-        let visibleEnd = readingMode == .doublePage ? currentPageIndex - currentPageIndex % 2 + 1 : currentPageIndex
-        return visibleEnd >= manager.pages.count - 1
+        return furthestVisiblePageIndex(from: currentPageIndex) >= manager.pages.count - 1
+    }
+
+    private func furthestVisiblePageIndex(from pageIndex: Int) -> Int {
+        ReaderProgressPolicy.furthestVisiblePageIndex(
+            from: pageIndex,
+            pageCount: manager.pages.count,
+            isDoublePage: readingMode == .doublePage
+        )
     }
 
     private var guidedPanelReadingDirection: ReadingDirection {
@@ -3135,7 +3142,11 @@ struct ReaderView: View {
         lastSavedScrollProgress = clampedProgress
         lastSavedScrollPageProgress = clampedPageProgress
         comic.currentPageIndex = clampedPageIndex
-        comic.furthestPageIndex = max(comic.furthestPageIndex, clampedPageIndex)
+        comic.furthestPageIndex = max(
+            comic.furthestPageIndex,
+            clampedPageIndex,
+            furthestVisiblePageIndex(from: clampedPageIndex)
+        )
         comic.progressUpdatedAt = now
         comic.hasBeenOpened = true
         comic.scrollProgress = clampedProgress
@@ -3149,14 +3160,15 @@ struct ReaderView: View {
 
     private func recordReadingActivity() {
         let now = Date()
-        let pageIndex = min(max(currentPageIndex, 0), max(0, manager.pages.count - 1))
+        guard !manager.pages.isEmpty else { return }
+        let pageIndex = furthestVisiblePageIndex(from: currentPageIndex)
         ReadingActivityStore.shared.record(
             comicID: comic.id,
             previousDate: activityLastRecordedAt,
             now: now,
             previousPageIndex: activityLastPageIndex,
             currentPageIndex: pageIndex,
-            completed: comic.hasBeenOpened && pageIndex >= max(0, manager.pages.count - 1)
+            completed: comic.hasBeenOpened && isOnLastPage
         )
         activityLastRecordedAt = now
         activityLastPageIndex = pageIndex
@@ -3466,6 +3478,12 @@ nonisolated enum PageTurnPolicy {
 }
 
 nonisolated enum ReaderProgressPolicy {
+    static func furthestVisiblePageIndex(from pageIndex: Int, pageCount: Int, isDoublePage: Bool) -> Int {
+        let clamped = min(max(pageIndex, 0), max(0, pageCount - 1))
+        guard isDoublePage else { return clamped }
+        return min(clamped - clamped % 2 + 1, max(0, pageCount - 1))
+    }
+
     static func clampedPageIndex(_ pageIndex: Int, loadedPageCount: Int, declaredPageCount: Int) -> Int {
         let pageCount = max(loadedPageCount, declaredPageCount)
         return min(max(pageIndex, 0), max(0, pageCount - 1))
