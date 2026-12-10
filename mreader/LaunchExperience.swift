@@ -12,7 +12,7 @@ nonisolated enum LaunchExperienceMetrics {
     static let artworkPointSize: CGFloat = 108
     static let brandBottomPadding: CGFloat = 28
     static let labelSpacing: CGFloat = 5
-    static let minimumDisplayDurationNanoseconds: UInt64 = 2_000_000_000
+    static let minimumDisplayDurationNanoseconds: UInt64 = 0
     static let fadeDuration: Double = 0.20
     static let overlayAccessibilityIdentifier = "mreader.launch.overlay"
 }
@@ -22,11 +22,9 @@ nonisolated enum LaunchPhase: Equatable {
     case ready
 }
 
-/// 启动体验是品牌识别的一部分，固定使用中文，避免系统语言或 storyboard
-/// 本地化选择让用户在启动过程中看到不同语言的两套文案。
 nonisolated enum LaunchExperienceCopy {
-    static let brandLine = "MReader · 读懂每一页"
-    static let capabilitiesLine = "本地书架 · AI 翻译 · 沉浸阅读"
+    static let brandLine = NSLocalizedString("mainLabel.text", tableName: "LaunchScreen", comment: "Launch headline")
+    static let capabilitiesLine = NSLocalizedString("capabilitiesLabel.text", tableName: "LaunchScreen", comment: "Launch subtitle")
 }
 
 /// Coordinates the minimum brand exposure with the local state required for

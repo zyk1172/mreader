@@ -159,11 +159,13 @@ class ComicManager {
     nonisolated struct LibraryScanResult: Sendable {
         let comics: [ImportResult]
         let series: [ScannedSeries]
+        var unsupportedArchives = 0
     }
 
     nonisolated struct ImportFolderInspection: Sendable {
         let hasDirectImages: Bool
         let importableChildren: [URL]
+        var unsupportedArchives: [URL] = []
     }
 
     nonisolated struct LoadResult: Sendable {
@@ -351,49 +353,16 @@ class ComicManager {
             return importArchiveReference(url: url, destinationRoot: destinationRoot)
         }
 
-        let imageSourceURL: URL
-        var temporaryExtractionURL: URL?
-
-        if isUnsupportedArchiveExtension(ext) {
-            return nil
-        } else if ext == "pdf" {
-            guard let extractedURL = await extractImagesFromPDF(url) else {
-                return nil
-            }
-            temporaryExtractionURL = extractedURL
-            imageSourceURL = extractedURL
-        } else {
-            imageSourceURL = url
+        if ext == "pdf" {
+            return try? importPDF(url, destinationRoot: destinationRoot)
         }
-        defer {
-            if let temporaryExtractionURL {
-                try? FileManager.default.removeItem(at: temporaryExtractionURL)
-            }
-        }
-
+        guard !isUnsupportedArchiveExtension(ext) else { return nil }
         let destinationFolder: URL
-        if temporaryExtractionURL != nil {
-            guard let movedFolder = withLibraryWriteAccess(destinationRoot: destinationRoot, { libraryRoot -> URL? in
-                let targetFolder = uniqueFolder(in: libraryRoot, preferredName: sanitizedFolderName(url.deletingPathExtension().lastPathComponent))
-                do {
-                    try FileManager.default.moveItem(at: imageSourceURL, to: targetFolder)
-                    return targetFolder
-                } catch {
-                    logger.error("import-document-move-failed target=\(targetFolder.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
-                    return nil
-                }
-            }) ?? nil else {
-                return nil
-            }
-            destinationFolder = movedFolder
-            temporaryExtractionURL = nil
-        } else if destinationRoot == nil && imageSourceURL.hasDirectoryPath && isInsideLocalLibrary(imageSourceURL) {
-            destinationFolder = imageSourceURL
+        if destinationRoot == nil && url.hasDirectoryPath && isInsideLocalLibrary(url) {
+            destinationFolder = url
         } else {
-            guard let copiedFolder = copyImagesToLocalLibrary(from: imageSourceURL, title: url.deletingPathExtension().lastPathComponent, root: destinationRoot) else {
-                return nil
-            }
-            destinationFolder = copiedFolder
+            guard let folder = copyImagesToLocalLibrary(from: url, title: url.deletingPathExtension().lastPathComponent, root: destinationRoot) else { return nil }
+            destinationFolder = folder
         }
 
         let summary = imageSummary(from: destinationFolder)
@@ -412,6 +381,33 @@ class ComicManager {
             )
         }
         return nil
+    }
+
+    nonisolated static func importPDF(_ url: URL, destinationRoot: URL?) throws -> ImportResult {
+        let access = SecurityScopedResource(url: url)
+        defer { access.stop() }
+        guard let document = PDFDocument(url: url), !document.isLocked,
+              document.pageCount > 0, document.page(at: 0) != nil else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        guard let result = try withLibraryWriteAccess(destinationRoot: destinationRoot, { root in
+            let source = url.standardizedFileURL
+            let target = root.appendingPathComponent(url.lastPathComponent).standardizedFileURL
+            if source == target || (destinationRoot == nil && isInsideLocalLibrary(source)) {
+                guard let result = pdfChapterResult(from: source) else { throw CocoaError(.fileReadUnknown) }
+                return result
+            }
+            if FileManager.default.contentsEqual(atPath: source.path, andPath: target.path),
+               let result = pdfChapterResult(from: target) { return result }
+            let copy = uniqueURL(in: root, preferredName: url.lastPathComponent, isDirectory: false)
+            try FileManager.default.copyItem(at: source, to: copy)
+            guard let result = pdfChapterResult(from: copy) else {
+                try FileManager.default.removeItem(at: copy)
+                throw CocoaError(.fileReadUnknown)
+            }
+            return result
+        }) else { throw CocoaError(.fileWriteNoPermission) }
+        return result
     }
 
     nonisolated static func ensureLocalLibraryExists() {
@@ -434,12 +430,14 @@ class ComicManager {
             logMemory("scan-start root=\(libraryRoot.lastPathComponent) children=\(children.count)")
             var archiveCount = 0
             var folderChapterCount = 0
+            var unsupportedArchives = 0
             for batchStart in stride(from: 0, to: children.count, by: scanBatchSize) {
                 let batchEnd = min(batchStart + scanBatchSize, children.count)
                 autoreleasepool {
                     for child in children[batchStart..<batchEnd] {
                         if isDirectory(child) {
                             let detected = scanSeriesFolder(child)
+                            unsupportedArchives += detected.unsupportedArchives
                             archiveCount += detected.archiveCount
                             folderChapterCount += detected.folderChapterCount
                             if !detected.series.isEmpty {
@@ -450,6 +448,9 @@ class ComicManager {
                             continue
                         }
 
+                        if isUnsupportedArchiveExtension(child.pathExtension.lowercased()) {
+                            unsupportedArchives += 1
+                        }
                         if isArchiveOrDocument(child) {
                             archiveCount += 1
                         }
@@ -470,7 +471,8 @@ class ComicManager {
             }
             return LibraryScanResult(
                 comics: comics.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending },
-                series: series.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+                series: series.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending },
+                unsupportedArchives: unsupportedArchives
             )
         } ?? LibraryScanResult(comics: [], series: [])
     }
@@ -520,6 +522,10 @@ class ComicManager {
                 destinationURL = url
             } else {
                 guard let copiedURL = withLibraryWriteAccess(destinationRoot: destinationRoot, { libraryRoot -> URL? in
+                    let existingURL = libraryRoot.appendingPathComponent(url.lastPathComponent)
+                    if FileManager.default.contentsEqual(atPath: url.path, andPath: existingURL.path) {
+                        return existingURL
+                    }
                     let destinationURL = uniqueURL(in: libraryRoot, preferredName: url.lastPathComponent, isDirectory: false)
                     do {
                         try FileManager.default.copyItem(at: url, to: destinationURL)
@@ -977,13 +983,16 @@ class ComicManager {
         return URL(fileURLWithPath: path)
     }
 
-    nonisolated static func deleteLibraryPath(_ path: String?) {
-        guard let path else { return }
-        let url = URL(fileURLWithPath: path)
-        guard isInsideLocalLibrary(url) else { return }
-        _ = withSelectedLibraryRoot { _ in
-            try? FileManager.default.removeItem(at: url)
+    nonisolated static func deleteLibraryPath(_ path: String?) throws {
+        guard let path else { throw CocoaError(.fileNoSuchFile) }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let removed: Void? = try withSelectedLibraryRoot { root in
+            guard url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.pathComponents
+                    .starts(with: root.resolvingSymlinksInPath().standardizedFileURL.pathComponents),
+                  url != root.standardizedFileURL else { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.removeItem(at: url)
         }
+        guard removed != nil else { throw CocoaError(.fileWriteNoPermission) }
     }
 
     nonisolated static func temporaryImportCacheSize() -> Int64 {
@@ -1062,15 +1071,18 @@ class ComicManager {
         }
         var hasDirectImages = false
         var importableChildren: [URL] = []
+        var unsupportedArchives: [URL] = []
         for child in contents.sorted(by: { $0.path.localizedStandardCompare($1.path) == .orderedAscending }) {
             let ext = child.pathExtension.lowercased()
             if supportedImageExtensions.contains(ext) {
                 hasDirectImages = true
             } else if isDirectory(child) || isReadableArchive(child) || supportedDocumentExtensions.contains(ext) {
                 importableChildren.append(child)
+            } else if isUnsupportedArchiveExtension(ext) {
+                unsupportedArchives.append(child)
             }
         }
-        return ImportFolderInspection(hasDirectImages: hasDirectImages, importableChildren: importableChildren)
+        return ImportFolderInspection(hasDirectImages: hasDirectImages, importableChildren: importableChildren, unsupportedArchives: unsupportedArchives)
     }
     
     // 递归获取所有图片文件
@@ -2277,6 +2289,7 @@ class ComicManager {
         let directComic: ImportResult?
         let archiveCount: Int
         let folderChapterCount: Int
+        var unsupportedArchives = 0
     }
 
     nonisolated private static func scanSeriesFolder(_ seriesURL: URL) -> SeriesFolderScan {
@@ -2286,7 +2299,11 @@ class ComicManager {
         var chapters: [ScannedChapter] = []
         var archiveCount = 0
         var folderChapterCount = 0
+        var unsupportedArchives = 0
         for child in children {
+            if isUnsupportedArchiveExtension(child.pathExtension.lowercased()) && !isDirectory(child) {
+                unsupportedArchives += 1
+            }
             if isArchiveOrDocument(child) {
                 archiveCount += 1
             }
@@ -2298,7 +2315,7 @@ class ComicManager {
         }
 
         if chapters.isEmpty, hasDirectImages(in: seriesURL), let directComic = importResultForLocalFolder(seriesURL) {
-            return SeriesFolderScan(series: [], directComic: directComic, archiveCount: 0, folderChapterCount: 1)
+            return SeriesFolderScan(series: [], directComic: directComic, archiveCount: 0, folderChapterCount: 1, unsupportedArchives: unsupportedArchives)
         }
 
         let sortedChapters = chapters.sorted { lhs, rhs in
@@ -2322,7 +2339,8 @@ class ComicManager {
             series: scannedSeries,
             directComic: nil,
             archiveCount: archiveCount,
-            folderChapterCount: folderChapterCount
+            folderChapterCount: folderChapterCount,
+            unsupportedArchives: unsupportedArchives
         )
     }
 

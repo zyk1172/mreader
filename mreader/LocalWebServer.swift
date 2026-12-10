@@ -172,7 +172,6 @@ final class LocalWebServer: ObservableObject {
 
     private var worker: LocalWebServerWorker?
     private var generation = UUID()
-    private var onUpload: ((URL) -> Void)?
 
     /// Startup maintenance uses the same cleanup entry point as before the worker
     /// split. It is intentionally nonisolated because it performs only filesystem
@@ -181,9 +180,8 @@ final class LocalWebServer: ObservableObject {
         LocalWebServerWorker.clearStaleBodyFiles()
     }
 
-    func start(onUpload: @escaping (URL) -> Void) {
+    func start(onUpload: @escaping @MainActor @Sendable (URL) -> Void) {
         stop()
-        self.onUpload = onUpload
         errorMessage = nil
 
         let generation = UUID()
@@ -205,10 +203,7 @@ final class LocalWebServer: ObservableObject {
                     self.address = ""
                 }
             },
-            uploadHandler: { [weak self] url in
-                guard let self, self.generation == generation else { return }
-                self.onUpload?(url)
-            }
+            uploadHandler: onUpload
         )
         self.worker = worker
         worker.start()
@@ -218,7 +213,6 @@ final class LocalWebServer: ObservableObject {
         generation = UUID()
         worker?.stop()
         worker = nil
-        onUpload = nil
         isRunning = false
         address = ""
     }
@@ -256,6 +250,7 @@ nonisolated private final class LocalWebServerWorker: @unchecked Sendable {
 
     private let port: UInt16 = 8080
     private let maxUploadSize = 300 * 1024 * 1024
+    private var maxRequestBodySize: Int { maxUploadSize + 64 * 1024 }
     private let maximumConnections = 4
     private let idleTimeout: TimeInterval = 30
     private let allowedUploadExtensions: Set<String> = [
@@ -371,7 +366,7 @@ nonisolated private final class LocalWebServerWorker: @unchecked Sendable {
         }
 
         let expectedPath = "/\(token)/upload"
-        let maximumBytes = maxUploadSize
+        let maximumBytes = maxRequestBodySize
         let state = HTTPRequestReceiveState { header in
             if let request = Self.requestLine(from: header), request.method == "POST" {
                 guard request.path == expectedPath else { throw HTTPRequestReceiveError.forbidden }
@@ -438,7 +433,7 @@ nonisolated private final class LocalWebServerWorker: @unchecked Sendable {
             }
         }
 
-        if state.contentLength > maxUploadSize {
+        if state.contentLength > maxRequestBodySize {
             finish(
                 state: state,
                 response: httpResponse(
@@ -495,7 +490,7 @@ nonisolated private final class LocalWebServerWorker: @unchecked Sendable {
                         contentType: "text/plain; charset=utf-8",
                         body: "上传请求的 Content-Length 无效。"
                     )
-                } else if state.contentLength > maxUploadSize {
+                } else if state.contentLength > maxRequestBodySize {
                     response = httpResponse(
                         status: "413 Payload Too Large",
                         contentType: "text/plain; charset=utf-8",
@@ -595,11 +590,16 @@ nonisolated private final class LocalWebServerWorker: @unchecked Sendable {
         }
 
         do {
-            let uploadRoot = ComicManager.webUploadTemporaryRoot()
-            try FileManager.default.createDirectory(at: uploadRoot, withIntermediateDirectories: true)
-            let destinationURL = uploadRoot.appendingPathComponent(uploadedFile.fileName)
-            try? FileManager.default.removeItem(at: destinationURL)
-            try copyFileRange(from: bodyURL, range: uploadedFile.range, to: destinationURL)
+            let uploadDirectory = ComicManager.webUploadTemporaryRoot()
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: uploadDirectory, withIntermediateDirectories: true)
+            let destinationURL = uploadDirectory.appendingPathComponent(uploadedFile.fileName)
+            do {
+                try copyFileRange(from: bodyURL, range: uploadedFile.range, to: destinationURL)
+            } catch {
+                try? FileManager.default.removeItem(at: uploadDirectory)
+                throw error
+            }
 
             Task { @MainActor [uploadHandler] in
                 uploadHandler(destinationURL)
@@ -750,21 +750,76 @@ nonisolated private final class LocalWebServerWorker: @unchecked Sendable {
         </head>
         <body><main>
         <h1>MReader 网页导入</h1>
-        <p>选择 ZIP、CBZ、EPUB、PDF 或图片上传。上传完成后 app 会自动加入书架。</p>
+        <p>支持 ZIP、CBZ、EPUB、PDF 和常见图片，单文件最大 300 MiB。文件送达后，可在 MReader 的后台任务中查看导入结果。</p>
         <form method="post" action="/\(token)/upload" enctype="multipart/form-data">
-        <input name="file" type="file" accept=".zip,.cbz,.epub,.pdf,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif" required>
-        <button type="submit">上传到 MReader</button>
+        <label for="file">选择文件</label>
+        <input id="file" name="file" type="file" accept=".zip,.cbz,.epub,.pdf,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif" required>
+        <p id="selection"></p>
+        <button id="submit" type="submit">上传到 MReader</button>
+        <progress id="progress" max="1" hidden aria-label="上传进度"></progress>
+        <p id="status" role="status" aria-live="polite"></p>
         </form>
+        <script>
+        const form = document.querySelector('form');
+        const input = document.querySelector('#file');
+        const submit = document.querySelector('#submit');
+        const progress = document.querySelector('#progress');
+        const status = document.querySelector('#status');
+        const limit = \(maxUploadSize);
+        input.addEventListener('change', () => {
+          const file = input.files[0];
+          document.querySelector('#selection').textContent = file
+            ? file.name + ' · ' + (file.size / 1048576).toFixed(2) + ' MiB' : '';
+          status.textContent = file && file.size > limit ? '文件超过 300 MiB，请重新选择。' : '';
+        });
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          const file = input.files[0];
+          if (!file || file.size > limit || submit.disabled) return;
+          const data = new FormData(form);
+          submit.disabled = true;
+          input.disabled = true;
+          progress.hidden = false;
+          progress.removeAttribute('value');
+          status.textContent = '正在传输…';
+          const request = new XMLHttpRequest();
+          function fail(message) {
+            status.textContent = message;
+            submit.disabled = false;
+            input.disabled = false;
+            progress.hidden = true;
+          }
+          request.upload.onprogress = event => {
+            if (event.lengthComputable) progress.value = event.loaded / event.total;
+          };
+          request.onload = () => {
+            if (request.status === 200) {
+              document.open();
+              document.write(request.responseText);
+              document.close();
+            } else {
+              fail(request.responseText || '上传失败，请重试。');
+            }
+          };
+          request.onerror = () => fail('连接中断，请确认 MReader 的网页导入仍在运行，再重试。');
+          request.open('POST', form.action);
+          request.send(data);
+        });
+        </script>
         </main></body></html>
         """
     }
 
     private func successPage(fileName: String) -> String {
-        """
+        let escapedName = fileName
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        return """
         <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
         <body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:32px;background:#f5f5f7;color:#111">
         <main style="max-width:520px;margin:auto;background:white;border-radius:16px;padding:24px">
-        <h1>上传完成</h1><p>\(fileName) 已发送到 MReader，可以回到 app 查看导入结果。</p>
+        <h1>文件已收到</h1><p>\(escapedName) 正在导入。请在 MReader 的后台任务中查看入库结果。</p>
         <p><a href="/\(token)/">继续上传</a></p>
         </main></body></html>
         """

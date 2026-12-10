@@ -3,11 +3,11 @@ import Testing
 
 @MainActor
 struct StartupPresentationTests {
-    @Test func launchCoverKeepsTheRequestedMinimumDuration() {
+    @Test func launchCoverCanEndAsSoonAsShelfIsReady() {
         #expect(
             StartupRootView.minimumCoverDurationNanoseconds
                 == LaunchExperienceMetrics.minimumDisplayDurationNanoseconds
         )
-        #expect(StartupRootView.minimumCoverDurationNanoseconds == 2_000_000_000)
+        #expect(StartupRootView.minimumCoverDurationNanoseconds == 0)
     }
 }

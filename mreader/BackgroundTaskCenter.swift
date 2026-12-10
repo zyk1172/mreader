@@ -26,6 +26,7 @@ struct MReaderBackgroundTask: Identifiable, Equatable, Sendable {
 final class BackgroundTaskCenter: ObservableObject {
     static let shared = BackgroundTaskCenter()
 
+    @Published private(set) var recentImports: [MReaderBackgroundTask] = []
     @Published private(set) var tasks: [MReaderBackgroundTask] = []
 
     var isActive: Bool {
@@ -63,7 +64,11 @@ final class BackgroundTaskCenter: ObservableObject {
         }
     }
 
-    func finish(_ id: UUID) {
+    func finish(_ id: UUID, importOutcome: String? = nil) {
+        if let importOutcome, var task = tasks.first(where: { $0.id == id }) {
+            task.detail = [task.detail, importOutcome].compactMap { $0 }.joined(separator: "\n")
+            recentImports = Array(([task] + recentImports).prefix(8))
+        }
         tasks.removeAll { $0.id == id }
     }
 
@@ -76,6 +81,8 @@ final class BackgroundTaskCenter: ObservableObject {
 struct BackgroundTaskIndicator: View {
     @ObservedObject var center: BackgroundTaskCenter
     var onSelect: (BackgroundTaskDestination) -> Void = { _ in }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var selectedImport: MReaderBackgroundTask?
 
     var body: some View {
         Menu {
@@ -100,7 +107,20 @@ struct BackgroundTaskIndicator: View {
                     }
                 }
             }
+            if !center.recentImports.isEmpty {
+                Section("import.recentWeb".localized) {
+                    ForEach(center.recentImports) { task in
+                        Button(task.detail?.components(separatedBy: "\n").first ?? task.title) {
+                            selectedImport = task
+                        }
+                    }
+                }
+            }
         } label: {
+            if reduceMotion || !center.isActive {
+                Image(systemName: center.isActive ? "gearshape.2.fill" : "tray")
+                    .accessibilityLabel("import.recentWeb".localized)
+            } else {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                 let angle = timeline.date.timeIntervalSinceReferenceDate
                     .truncatingRemainder(dividingBy: 1.1) / 1.1 * 360
@@ -122,6 +142,15 @@ struct BackgroundTaskIndicator: View {
             }
             .accessibilityLabel("background.processing".localized)
             .accessibilityValue("background.taskCount".localizedFormat(center.tasks.count))
+            }
+        }
+        .alert("import.recentWeb".localized, isPresented: Binding(
+            get: { selectedImport != nil },
+            set: { if !$0 { selectedImport = nil } }
+        ), presenting: selectedImport) { _ in
+            Button("nav.done".localized, role: .cancel) { selectedImport = nil }
+        } message: { task in
+            Text(task.detail ?? task.title)
         }
     }
 }

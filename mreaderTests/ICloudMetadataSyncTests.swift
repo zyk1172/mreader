@@ -71,6 +71,47 @@ struct ICloudMetadataSyncTests {
     }
 
     @Test
+    func resetWinsInEitherOrderAndLaterReadingStartsFromReset() {
+        let before = Date(timeIntervalSince1970: 100)
+        let resetAt = Date(timeIntervalSince1970: 200)
+        let readAgainAt = Date(timeIntervalSince1970: 300)
+        let old = SyncedComicMetadata(identity: "local:Book.cbz", currentPageIndex: 29,
+                                      furthestPageIndex: 29, progressUpdatedAt: before,
+                                      lastReadAt: before, hasBeenOpened: true, scrollProgress: 0.9)
+        let reset = SyncedComicMetadata(identity: old.identity, currentPageIndex: 0,
+                                        progressUpdatedAt: resetAt, progressResetAt: resetAt)
+        for result in [ICloudMetadataMergePolicy.mergeComic(local: old, remote: reset),
+                       ICloudMetadataMergePolicy.mergeComic(local: reset, remote: old)] {
+            #expect(result.currentPageIndex == 0)
+            #expect(result.furthestPageIndex == 0)
+            #expect(result.hasBeenOpened == false)
+            #expect(result.scrollProgress == 0)
+            let reread = SyncedComicMetadata(identity: old.identity, currentPageIndex: 3,
+                                             furthestPageIndex: 3, progressUpdatedAt: readAgainAt, hasBeenOpened: true)
+            let after = ICloudMetadataMergePolicy.mergeComic(local: result, remote: reread)
+            #expect(after.furthestPageIndex == 3)
+            #expect(after.hasBeenOpened)
+            #expect(after.progressResetAt == resetAt)
+        }
+    }
+
+    @Test
+    func independentBookmarksMergeAndOldCopiesCannotUndoDeletion() {
+        let first = ComicBookmark(pageIndex: 7)
+        let second = ComicBookmark(pageIndex: 12)
+        let a = SyncedComicMetadata(identity: "local:Book.cbz", bookmarks: [first])
+        let b = SyncedComicMetadata(identity: a.identity, bookmarks: [second])
+        let combined = ICloudMetadataMergePolicy.mergeComic(local: a, remote: b)
+        #expect(combined.bookmarks == [first, second])
+        let deletionDate = (first.editedAt ?? Date()).addingTimeInterval(1)
+        let deletion = SyncedComicMetadata(identity: a.identity, removedBookmarks: [first.id: deletionDate], bookmarks: [second])
+        let after = ICloudMetadataMergePolicy.mergeComic(local: combined, remote: deletion)
+        #expect(after.bookmarks == [second])
+        #expect(ICloudMetadataMergePolicy.mergeComic(local: a, remote: after).bookmarks == [second])
+        #expect(ICloudMetadataMergePolicy.mergeComic(local: after, remote: a).removedBookmarks[first.id] == deletionDate)
+    }
+
+    @Test
     func ambiguousV1IdentityFailsClosed() {
         let path = "/private/var/mobile/MReader/Series/Book.cbz"
         let first = ComicBook(

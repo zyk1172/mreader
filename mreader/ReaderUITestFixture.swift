@@ -17,7 +17,19 @@ enum ReaderUITestFixture {
     static func makeComic(force: Bool = false) -> ComicBook? {
         guard force || isEnabled else { return nil }
 
-        let longStrip = ProcessInfo.processInfo.arguments.contains("-mreader-ui-testing-long-strip")
+        let arguments = ProcessInfo.processInfo.arguments
+        let longStrip = arguments.contains("-mreader-ui-testing-long-strip")
+        let mode: ReadingMode
+        if longStrip {
+            mode = .continuousScroll
+        } else if arguments.contains("-mreader-ui-testing-vertical") {
+            mode = .verticalPage
+        } else if arguments.contains("-mreader-ui-testing-double") {
+            mode = .doublePage
+        } else {
+            mode = .horizontalPage
+        }
+        let direction: ReadingDirection = arguments.contains("-mreader-ui-testing-rtl") ? .rightToLeft : .leftToRight
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(longStrip ? "MReaderUITestLongStrip" : "MReaderUITestReader", isDirectory: true)
         do {
@@ -61,8 +73,9 @@ enum ReaderUITestFixture {
                 isOCREnabled: true,
                 isAITranslationEnabled: true,
                 hasInitializedReadingPreset: true,
-                readingModeRaw: longStrip ? ReadingMode.continuousScroll.rawValue : ReadingMode.horizontalPage.rawValue,
-                pageTurnAnimationRaw: PageTurnAnimation.slide.rawValue,
+                readingDirectionRaw: direction.rawValue,
+                readingModeRaw: mode.rawValue,
+                pageTurnAnimationRaw: mode == .verticalPage ? PageTurnAnimation.curl.rawValue : PageTurnAnimation.slide.rawValue,
                 imageFitModeRaw: longStrip ? ImageFitMode.fitWidth.rawValue : ImageFitMode.fitScreen.rawValue
             )
         } catch {

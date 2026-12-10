@@ -8,6 +8,32 @@ import UIKit
 @Suite(.serialized)
 @MainActor
 struct ComicAuditFixTests {
+    @Test(arguments: [
+        (false, false, -120.0, true),
+        (false, true, 120.0, true),
+        (false, true, -120.0, false),
+        (true, false, -120.0, true),
+        (true, true, -120.0, true),
+        (true, true, 120.0, false)
+    ])
+    func pageTurnUsesTheSameForwardDirectionForPreviewAndRelease(_ input: (Bool, Bool, Double, Bool)) {
+        let (vertical, rtl, delta, forward) = input
+        let logical = PageTurnPolicy.forwardDelta(CGFloat(delta), vertical: vertical, rtl: rtl)
+        #expect((logical > 0) == forward)
+        #expect((logical > 72) == forward)
+        #expect(PageTurnPolicy.leftSideAdvances(vertical: vertical, rtl: rtl) == (!vertical && rtl))
+    }
+
+    @Test
+    func corruptPDFImportReportsFailure() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Unreadable-\(UUID()).pdf")
+        try Data("Unreadable PDF".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        await #expect(throws: CocoaError.self) {
+            try await LibraryImportService.importItem(url: url)
+        }
+    }
+
     @Test(arguments: [Float(0.95), Float(0.70)])
     func pageContainerCannotDeleteChildrenBeforeFusion(parentConfidence: Float) {
         let parent = region(CGRect(x: 0, y: 0, width: 1, height: 1), confidence: parentConfidence)

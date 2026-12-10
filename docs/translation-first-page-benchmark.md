@@ -111,3 +111,17 @@ Check the following separately rather than giving one subjective score:
 - note total translation time and obvious retries/failures.
 
 Simulator and physical-device OCR can differ because Apple Vision/ImageAnalyzer behavior is runtime-dependent. For product-quality judgment, repeat the page on the iPhone/iPad you actually read on and treat that as a separate baseline rather than assuming simulator output is identical.
+
+
+## Release comparison
+
+Use the fixed samples in `mreaderTests/Fixtures/translation_quality_manifest.json` as the starting set. Record the image SHA-1 and reuse the same page, provider, model version, target language, recognition mode and device on both builds. Keep the manifest status of candidates until a reviewer signs off on the source image and labels. Add licensed and reviewed pages for vertical Japanese, across-panel dialogue, small type, sound effects, dialogue over a face, and reversed columns. Record coverage separately for each case before pooling results.
+
+1. Capture the source page and both rendered translations at the same zoom. Assign random A/B labels per page and keep the mapping hidden until the reviewer submits the result.
+2. Record the number of source bubbles, omissions, incorrect bubble assignments, obscured text or faces, name inconsistencies, and times the reviewer needs to switch to the original. Use the source bubble count as the denominator for omissions and assignment errors.
+3. Record time to usable translation and full-page completion separately. Record whether the page used a cache hit, Apple language packs, or a network provider.
+4. Reveal the build labels after scoring. Report raw counts and paired changes per case along with preference or tie. Keep simulator diagnostics and physical-device results in separate rows.
+
+| Sample and SHA-1 | A/B | Source bubbles | Missing | Wrong bubble | Obscuration | Name changes | Switches to original | Usable time | Complete time | Preference |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| | | | | | | | | | | |

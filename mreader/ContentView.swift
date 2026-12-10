@@ -54,6 +54,7 @@ enum ShelfFilter: String, CaseIterable {
     case local
     case komga
     case opds
+    case offline
 }
 
 enum MainShelfPage: String, CaseIterable {
@@ -70,7 +71,7 @@ enum ImportPickerMode {
 private enum DeleteRequest: Identifiable {
     case comic(ComicBook)
     case series(ComicSeries)
-    case selection(comics: Set<UUID>, series: Set<UUID>)
+    case selection(comics: Set<UUID>, series: Set<UUID>, summary: String)
 
     var id: String {
         switch self {
@@ -78,7 +79,7 @@ private enum DeleteRequest: Identifiable {
             return "comic-\(comic.id.uuidString)"
         case .series(let series):
             return "series-\(series.id.uuidString)"
-        case .selection(let comics, let series):
+        case .selection(let comics, let series, _):
             return "selection-\(comics.map(\.uuidString).sorted().joined(separator: ","))-\(series.map(\.uuidString).sorted().joined(separator: ","))"
         }
     }
@@ -96,8 +97,8 @@ private enum DeleteRequest: Identifiable {
             }
         case .series:
             return "delete.series".localized
-        case .selection:
-            return "delete.selection".localized
+        case .selection(_, _, let summary):
+            return summary
         }
     }
 }
@@ -218,7 +219,11 @@ private struct BackupPasswordRequest: Identifiable {
 }
 
 struct ContentView: View {
-    @StateObject private var library = ComicLibraryStore()
+    @ObservedObject var library: ComicLibraryStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shelfQuery = ""
+    @State private var draftPrompt = ""
     @StateObject private var webServer = LocalWebServer()
     @ObservedObject private var readingActivity = ReadingActivityStore.shared
     @ObservedObject private var backgroundTasks = BackgroundTaskCenter.shared
@@ -253,6 +258,7 @@ struct ContentView: View {
     @State private var importingSeriesID: UUID?
     @State private var deleteRequest: DeleteRequest?
     @State private var hideKomgaRequest: ComicBook?
+    @State private var lockComicRequest: ComicBook?
     @State private var resetProgressRequest: ComicBook?
     @State private var hiddenKomgaVersion = 0
     @State private var mediaSources: [MediaSource] = []
@@ -294,13 +300,21 @@ struct ContentView: View {
             || mediaSources.contains { $0.isEnabled && ($0.type == .komga || $0.type == .opds) }
     }
 
-    private var visibleComics: [ComicBook] {
+    private var displayableComics: [ComicBook] {
         _ = hiddenKomgaVersion
         let hiddenKeys = Set(hiddenKomgaComics.map(\.key))
         let displayableComics = library.comics.filter { comic in
             guard let hiddenKey = KomgaProvider.hiddenKey(for: comic) else { return true }
             return !hiddenKeys.contains(hiddenKey)
         }
+        if let fixture = uiTestingFixtureComic {
+            return [fixture] + displayableComics.filter { $0.id != fixture.id }
+        }
+        return displayableComics
+    }
+
+    private var visibleComics: [ComicBook] {
+        let displayableComics = self.displayableComics
         let filteredComics: [ComicBook]
         switch shelfFilter {
         case .all:
@@ -315,15 +329,18 @@ struct ContentView: View {
             filteredComics = displayableComics.filter { $0.sourceType == .komga }
         case .opds:
             filteredComics = displayableComics.filter { $0.sourceType == .opds }
+        case .offline:
+            filteredComics = displayableComics.filter { $0.sourceType == .local || offlineDownloads.isAvailableOffline($0) }
         }
-        if let uiTestingFixtureComic {
-            return [uiTestingFixtureComic] + filteredComics.filter { $0.id != uiTestingFixtureComic.id }
-        }
-        return filteredComics
+        let query = shelfQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return filteredComics }
+        let seriesIDs = Set(library.series.filter { $0.title.localizedStandardContains(query) }.map(\.id))
+        return filteredComics.filter { $0.title.localizedStandardContains(query) || $0.seriesID.map(seriesIDs.contains) == true }
     }
 
     var body: some View {
         shelfRootContent
+            .transaction { if reduceMotion { $0.animation = nil } }
             .onChange(of: selectedPage) { _, _ in
                 HapticManager.shared.play(.light)
             }
@@ -402,6 +419,18 @@ struct ContentView: View {
                     onBackground: { offlineTranslationManagerComic = nil }
                 )
             }
+            .confirmationDialog("comic.lock".localized, isPresented: Binding(
+                get: { lockComicRequest != nil },
+                set: { if !$0 { lockComicRequest = nil } }
+            ), titleVisibility: .visible, presenting: lockComicRequest) { comic in
+                Button("comic.lock".localized) {
+                    if ocrIndexer.activeComicID == comic.id { ocrIndexer.cancel() }
+                    library.setLocked(id: comic.id, isLocked: true)
+                    lockComicRequest = nil
+                }
+            } message: { _ in
+                Text("comic.lockScope".localized)
+            }
             .sheet(item: $backgroundTaskDestination) { destination in
                 if case .offlineTranslation(let comicID, _) = destination,
                    let comic = library.comics.first(where: { $0.id == comicID }) {
@@ -428,8 +457,8 @@ struct ContentView: View {
                 )
             }
             .sheet(isPresented: $showOCRSearch) {
-                OCRSearchView(comics: visibleComics) { result in
-                    guard var comic = library.comics.first(where: { $0.id == result.comicID }) else { return }
+                OCRSearchView(comics: displayableComics.filter { !$0.isLocked }, initialQuery: shelfQuery) { result in
+                    guard var comic = library.comics.first(where: { $0.id == result.comicID && !$0.isLocked }) else { return }
                     comic.currentPageIndex = min(max(result.pageIndex, 0), max(comic.totalPages - 1, 0))
                     comic.progressUpdatedAt = Date()
                     library.update(comic)
@@ -619,17 +648,17 @@ struct ContentView: View {
 
     private struct ShelfToolbarModifiers: ViewModifier {
         @ObservedObject var backgroundTasks: BackgroundTaskCenter
-        @Binding var backgroundTaskDestination: BackgroundTaskDestination?
+        var onSelectBackgroundTask: (BackgroundTaskDestination) -> Void
         var shelfActionMenu: ShelfActionMenuContent
 
         func body(content: Content) -> some View {
             content
                 .toolbar {
-                    if backgroundTasks.isActive {
+                    if backgroundTasks.isActive || !backgroundTasks.recentImports.isEmpty {
                         ToolbarItem(placement: .navigationBarTrailing) {
                             BackgroundTaskIndicator(
                                 center: backgroundTasks,
-                                onSelect: { backgroundTaskDestination = $0 }
+                                onSelect: onSelectBackgroundTask
                             )
                         }
                     }
@@ -699,7 +728,7 @@ struct ContentView: View {
                 }
                 Button {
                     HapticManager.shared.play(.medium)
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+                    withAnimation(.default) {
                         isSelectionMode.toggle()
                         selectedComicIDs.removeAll()
                         selectedSeriesIDs.removeAll()
@@ -721,15 +750,18 @@ struct ContentView: View {
                     Label("shelf.listMode".localized, systemImage: "list.bullet")
                 }
                 Divider()
+                if selectedPage == .library {
                 Menu {
                     FilterButton(title: "shelf.all".localized, icon: "books.vertical", filter: .all, current: $shelfFilter)
                     FilterButton(title: "shelf.inProgress".localized, icon: "clock", filter: .inProgress, current: $shelfFilter)
                     FilterButton(title: "shelf.locked".localized, icon: "lock", filter: .locked, current: $shelfFilter)
                     FilterButton(title: "shelf.local".localized, icon: "iphone", filter: .local, current: $shelfFilter)
                     FilterButton(title: "shelf.komga".localized, icon: "server.rack", filter: .komga, current: $shelfFilter)
+                    FilterButton(title: "offline.available".localized, icon: "arrow.down.circle", filter: .offline, current: $shelfFilter)
                     FilterButton(title: "shelf.opds".localized, icon: "books.vertical.circle", filter: .opds, current: $shelfFilter)
                 } label: {
                     Label("shelf.filterCategory".localized, systemImage: "books.vertical")
+                }
                 }
                 Divider()
                 Button {
@@ -773,7 +805,7 @@ struct ContentView: View {
     private var shelfToolbarModifiers: ShelfToolbarModifiers {
         ShelfToolbarModifiers(
             backgroundTasks: backgroundTasks,
-            backgroundTaskDestination: $backgroundTaskDestination,
+            onSelectBackgroundTask: openBackgroundTask,
             shelfActionMenu: ShelfActionMenuContent(
                 isSelectionMode: $isSelectionMode,
                 selectedComicIDs: $selectedComicIDs,
@@ -990,13 +1022,13 @@ struct ContentView: View {
                 .refreshable {
                     await refreshShelfLibraries()
                 }
-                .animation(.spring(response: 0.35, dampingFraction: 0.82), value: library.comics)
+
             }
         }
     }
 
     private var readingStatisticsPage: some View {
-        ReadingStatisticsView(comics: visibleComics)
+        ReadingStatisticsView(comics: displayableComics)
             .refreshable {
                 await refreshShelfLibraries()
             }
@@ -1005,14 +1037,21 @@ struct ContentView: View {
     private var settingsView: some View {
         NavigationStack {
             Form {
-                openAISettingsSection
-                aiDiagnosticsSection
-                MangaVisionDeveloperSettingsSection()
                 mediaSourceSettingsSection
                 importServiceSection
                 interactionSettingsSection
                 dataAndSyncSettingsSection
                 localLibrarySettingsSection
+                Section {
+                    NavigationLink("settings.advanced".localized) {
+                        Form {
+                            openAISettingsSection
+                            aiDiagnosticsSection
+                            MangaVisionDeveloperSettingsSection()
+                        }
+                        .navigationTitle("settings.advanced".localized)
+                    }
+                }
             }
             .navigationTitle("settings.title".localized)
             .navigationBarTitleDisplayMode(.inline)
@@ -1028,7 +1067,8 @@ struct ContentView: View {
                         Text("settings.translationStyleDescription".localized)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextEditor(text: $translationStyleInstructions)
+                        Button("settings.restoreDefault".localized) { draftPrompt = AITranslator.defaultTranslationStyleInstructions }
+                        TextEditor(text: $draftPrompt)
                             .font(.footnote.monospaced())
                             .scrollContentBackground(.hidden)
                             .background(Color.secondary.opacity(0.08))
@@ -1040,12 +1080,12 @@ struct ContentView: View {
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("nav.cancel".localized) {
-                                translationStyleInstructions = AITranslator.defaultTranslationStyleInstructions
                                 showTranslationPrompt = false
                             }
                         }
                         ToolbarItem(placement: .confirmationAction) {
                             Button("nav.done".localized) {
+                                translationStyleInstructions = draftPrompt
                                 showTranslationPrompt = false
                             }
                         }
@@ -1061,7 +1101,7 @@ struct ContentView: View {
                         // 缺少 {targetLanguage} / {readingOrder} 或 JSON 协议字段时，
                         // 请求会自动回退内置模板；这里必须让用户当场看见（审查 #6）。
                         if let warning = AITranslator.VisionPromptContract
-                            .validate(visionTranslationPromptTemplate)
+                            .validate(draftPrompt)
                             .warningMessage {
                             Label {
                                 Text(warning)
@@ -1072,7 +1112,8 @@ struct ContentView: View {
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                         }
-                        TextEditor(text: $visionTranslationPromptTemplate)
+                        Button("settings.restoreDefault".localized) { draftPrompt = AITranslator.defaultVisionTranslationPromptTemplate }
+                        TextEditor(text: $draftPrompt)
                             .font(.footnote.monospaced())
                             .scrollContentBackground(.hidden)
                             .background(Color.secondary.opacity(0.08))
@@ -1084,12 +1125,12 @@ struct ContentView: View {
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("nav.cancel".localized) {
-                                visionTranslationPromptTemplate = AITranslator.defaultVisionTranslationPromptTemplate
                                 showVisionPrompt = false
                             }
                         }
                         ToolbarItem(placement: .confirmationAction) {
                             Button("nav.done".localized) {
+                                visionTranslationPromptTemplate = draftPrompt
                                 showVisionPrompt = false
                             }
                         }
@@ -1173,7 +1214,7 @@ struct ContentView: View {
     private func shelfPageContent(for page: MainShelfPage) -> some View {
         if !hasAnyLibrarySource {
             missingLibraryRootView
-        } else if visibleComics.isEmpty && library.series.isEmpty {
+        } else if displayableComics.isEmpty && library.series.isEmpty {
             emptyShelfView
         } else if page == .continueReading {
             continueReadingPage
@@ -1181,6 +1222,7 @@ struct ContentView: View {
             readingStatisticsPage
         } else {
             libraryPage
+                .searchable(text: $shelfQuery, prompt: "shelf.search".localized)
         }
     }
 
@@ -1195,6 +1237,13 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("mreader.shelf.selectLibraryRoot")
+            remoteSourceLink
+        }
+    }
+
+    private var remoteSourceLink: some View {
+        NavigationLink("mediaSources.add".localized) {
+            MediaSourceSettingsView(library: library) { Task { await reloadMediaSourceState() } }
         }
     }
 
@@ -1203,17 +1252,28 @@ struct ContentView: View {
             ContentUnavailableView {
                 Label("shelf.emptyTitle".localized, systemImage: "books.vertical")
             } description: {
-                Text("shelf.emptyDescription".localized)
+                if library.unsupportedLocalArchiveCount > 0 {
+                    Text("import.unsupportedArchives".localizedFormat(library.unsupportedLocalArchiveCount))
+                } else {
+                    Text("shelf.emptyDescription".localized)
+                }
             } actions: {
-                Button("shelf.importComics".localized) {
-                    beginImport(.files)
+                if isRefreshingLibraries { ProgressView() }
+                ForEach(library.mediaSyncErrors.values.sorted(), id: \.self) { Text($0) }
+                if !hasLibraryRoot {
+                    remoteSourceLink
+                    Button("storage.refreshIndex".localized) { Task { await refreshShelfLibraries() } }
+                } else {
+                    Button("shelf.importComics".localized) {
+                        beginImport(.files)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("mreader.shelf.importFiles")
+                    Button("shelf.importFolder".localized) {
+                        beginImport(.folder)
+                    }
+                    .accessibilityIdentifier("mreader.shelf.importFolder")
                 }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("mreader.shelf.importFiles")
-                Button("shelf.importFolder".localized) {
-                    beginImport(.folder)
-                }
-                .accessibilityIdentifier("mreader.shelf.importFolder")
             }
             .frame(maxWidth: .infinity)
             .frame(minHeight: 460)
@@ -1224,8 +1284,8 @@ struct ContentView: View {
     }
 
     private var continueReadingComics: [ComicBook] {
-        visibleComics
-            .filter { $0.hasBeenOpened || readingActivity.hasActivity(for: $0.id) }
+        displayableComics
+            .filter { $0.hasBeenOpened || ($0.progressResetAt == nil && readingActivity.hasActivity(for: $0.id)) }
             .sorted { lhs, rhs in
                 if let fixtureID = uiTestingFixtureComic?.id {
                     if lhs.id == fixtureID { return true }
@@ -1263,7 +1323,7 @@ struct ContentView: View {
             let cardWidth = gridLayout.cardWidth
             let displayComics = visibleComics
             let comicIndex = ShelfComicIndex(comics: displayComics)
-            let seriesItems = shelfFilter == .all
+            let seriesItems = shelfFilter == .all && shelfQuery.isEmpty
                 ? library.series
                 : library.series.filter { comicIndex.visibleSeriesIDs.contains($0.id) }
             let sortedSeriesItems = sortedSeriesByTitle(seriesItems)
@@ -1271,7 +1331,14 @@ struct ContentView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if shelfDisplayMode == .grid {
+                    if sortedSeriesItems.isEmpty && rootComics.isEmpty {
+                        ContentUnavailableView {
+                            Label("shelf.noMatches".localized, systemImage: "magnifyingglass")
+                        } actions: {
+                            Button("shelf.clearFilter".localized) { shelfQuery = ""; shelfFilter = .all }
+                            if !shelfQuery.isEmpty { Button("ocr.search.title".localized) { showOCRSearch = true } }
+                        }
+                    } else if shelfDisplayMode == .grid && !dynamicTypeSize.isAccessibilitySize {
                         LazyVGrid(columns: gridLayout.columns, spacing: 24) {
                             ForEach(sortedSeriesItems) { series in
                                 seriesGridItem(series, comics: sortedComicsByTitle(comicIndex.comicsBySeriesID[series.id] ?? []), cardWidth: cardWidth)
@@ -1300,7 +1367,7 @@ struct ContentView: View {
             .refreshable {
                 await refreshShelfLibraries()
             }
-            .animation(.spring(response: 0.35, dampingFraction: 0.82), value: library.comics)
+
         }
     }
 
@@ -1325,6 +1392,7 @@ struct ContentView: View {
         case .local: return "shelf.local".localized
         case .komga: return "shelf.komga".localized
         case .opds: return "shelf.opds".localized
+        case .offline: return "shelf.offlineOnly".localized
         }
     }
 
@@ -1383,7 +1451,7 @@ struct ContentView: View {
                         })
                     }
                     .navigationDestination(item: $selectedSeriesReaderComic) { comic in
-                        readerDestination(for: comic)
+                        readerDestination(for: comic, fromSeries: true)
                             .transaction { transaction in
                                 transaction.animation = nil
                                 transaction.disablesAnimations = true
@@ -1430,7 +1498,8 @@ struct ContentView: View {
             Label("series.markAllRead".localized, systemImage: "checkmark.circle.fill")
         }
 
-        if let folderURL = ComicManager.urlForLibraryPath(series.libraryPath) {
+        if !library.comics.contains(where: { $0.seriesID == series.id && $0.isLocked }),
+           let folderURL = ComicManager.urlForLibraryPath(series.libraryPath) {
             ShareLink(item: folderURL) {
                 Label("comic.share".localized, systemImage: "square.and.arrow.up")
             }
@@ -1505,7 +1574,7 @@ struct ContentView: View {
                         })
                     }
                     .navigationDestination(item: $selectedSeriesReaderComic) { comic in
-                        readerDestination(for: comic)
+                        readerDestination(for: comic, fromSeries: true)
                             .transaction { transaction in
                                 transaction.animation = nil
                                 transaction.disablesAnimations = true
@@ -1551,6 +1620,7 @@ struct ContentView: View {
                 Label("aiProvider.title".localized, systemImage: "cpu")
             }
             Button {
+                draftPrompt = translationStyleInstructions
                 showTranslationPrompt = true
             } label: {
                 HStack {
@@ -1561,6 +1631,7 @@ struct ContentView: View {
                 }
             }
             Button {
+                draftPrompt = visionTranslationPromptTemplate
                 showVisionPrompt = true
             } label: {
                 HStack {
@@ -1621,7 +1692,7 @@ struct ContentView: View {
                 set: { enabled in
                     if enabled {
                         webServer.start { uploadedURL in
-                            importComic(from: uploadedURL)
+                            importComicsOrFolder(from: [uploadedURL], isWebUpload: true)
                         }
                     } else {
                         webServer.stop()
@@ -1697,8 +1768,11 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
-            if let date = iCloudSync.lastSyncAt {
-                LabeledContent("sync.metadata.lastSync".localized, value: date.formatted(date: .abbreviated, time: .shortened))
+            if let date = iCloudSync.lastWriteAt {
+                LabeledContent("sync.lastWrite".localized, value: date.formatted(date: .abbreviated, time: .shortened))
+            }
+            if let date = iCloudSync.lastRemoteUpdateAt {
+                LabeledContent("sync.lastReceived".localized, value: date.formatted(date: .abbreviated, time: .shortened))
             }
             if let error = iCloudSync.lastError {
                 Text(error).font(.caption).foregroundStyle(.red)
@@ -1766,7 +1840,12 @@ struct ContentView: View {
     private func requestDeleteSelectedItems() {
         guard !selectedComicIDs.isEmpty || !selectedSeriesIDs.isEmpty else { return }
         HapticManager.shared.play(.heavy)
-        deleteRequest = .selection(comics: selectedComicIDs, series: selectedSeriesIDs)
+        let singles = library.comics.filter { selectedComicIDs.contains($0.id) && $0.seriesID.map(selectedSeriesIDs.contains) != true }
+        let local = singles.filter { $0.sourceType == .local }.count + library.series.filter { selectedSeriesIDs.contains($0.id) && $0.libraryPath != nil }.count
+        let remote = singles.filter { $0.sourceType == .komga }.count
+        let shelf = singles.filter { $0.sourceType == .opds }.count + library.series.filter { selectedSeriesIDs.contains($0.id) && $0.libraryPath == nil }.count
+        deleteRequest = .selection(comics: Set(singles.map(\.id)), series: selectedSeriesIDs,
+                                   summary: "delete.batch".localizedFormat(local, remote, shelf))
     }
 
     private func performResetReadingProgress(for comic: ComicBook) {
@@ -1776,6 +1855,7 @@ struct ContentView: View {
         updated.scrollProgress = 0
         updated.scrollPageProgress = 0
         updated.progressUpdatedAt = Date()
+        updated.progressResetAt = updated.progressUpdatedAt
         updated.hasBeenOpened = false
         updated.lastReadAt = .distantPast
 
@@ -1802,26 +1882,30 @@ struct ContentView: View {
 
     private func performConfirmedDelete() {
         guard let request = deleteRequest else { return }
-        HapticManager.shared.play(.heavy)
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-            switch request {
-            case .comic(let comic):
-                library.delete(id: comic.id)
-            case .series(let series):
-                library.deleteSeries(id: series.id)
-            case .selection(let comicIDs, let seriesIDs):
-                for seriesID in seriesIDs {
-                    library.deleteSeries(id: seriesID)
-                }
-                for comicID in comicIDs {
-                    library.delete(id: comicID)
-                }
-            }
-            selectedComicIDs.removeAll()
-            selectedSeriesIDs.removeAll()
-            isSelectionMode = false
-        }
         deleteRequest = nil
+        let comicIDs: Set<UUID>
+        let seriesIDs: Set<UUID>
+        switch request {
+        case .comic(let item): comicIDs = [item.id]; seriesIDs = []
+        case .series(let item): comicIDs = []; seriesIDs = [item.id]
+        case .selection(let books, let folders, _): comicIDs = books; seriesIDs = folders
+        }
+        Task {
+            var failures: [String] = []
+            for id in seriesIDs {
+                let name = library.series.first { $0.id == id }?.title ?? ""
+                do { try await library.deleteSeries(id: id); selectedSeriesIDs.remove(id) }
+                catch { failures.append("\(name) · \(error.localizedDescription)") }
+            }
+            for id in comicIDs {
+                let name = library.comics.first { $0.id == id }?.title ?? ""
+                do { try await library.delete(id: id); selectedComicIDs.remove(id) }
+                catch { failures.append("\(name) · \(error.localizedDescription)") }
+            }
+            if failures.isEmpty { isSelectionMode = false }
+            else { importError = failures.joined(separator: "\n") }
+            HapticManager.shared.play(failures.isEmpty ? .success : .error)
+        }
     }
 
     private func performConfirmedKomgaHide() {
@@ -1831,7 +1915,7 @@ struct ContentView: View {
             let sourceName = await KomgaProvider.sourceName(for: comic)
             await KomgaProvider.hideComic(comic, sourceName: sourceName)
             await reloadMediaSourceState()
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+            withAnimation(.default) {
                 hiddenKomgaVersion += 1
             }
             library.refreshVisibility()
@@ -1839,17 +1923,36 @@ struct ContentView: View {
         }
     }
 
-    private func readerDestination(for comic: ComicBook) -> some View {
+    private func readerDestination(for comic: ComicBook, fromSeries: Bool = false) -> some View {
         let isFixture = uiTestingFixtureComic?.id == comic.id
+        let chapters = comic.seriesID.map { id in sortedComicsByTitle(displayableComics.filter { $0.seriesID == id }) } ?? []
+        let next = chapters.firstIndex { $0.id == comic.id }.flatMap { index in
+            chapters.dropFirst(index + 1).first
+        }
         return ReaderContainerView(
             comic: comic,
-            showsControlsForTesting: isFixture
+            showsControlsForTesting: isFixture,
+            nextComic: next,
+            onOpenNext: { nextComic in
+                if fromSeries { openSeriesReader(nextComic) } else { openReader(nextComic) }
+            }
         ) { updatedComic in
             if uiTestingFixtureComic?.id == updatedComic.id {
                 uiTestingFixtureComic = updatedComic
             } else {
                 library.update(updatedComic)
             }
+        }
+        .id(comic.id)
+    }
+
+    private func openBackgroundTask(_ destination: BackgroundTaskDestination) {
+        guard case .offlineTranslation(let comicID, _) = destination,
+              let comic = library.comics.first(where: { $0.id == comicID }) else { return }
+        if comic.isLocked {
+            authenticateLockedComic(comic) { backgroundTaskDestination = destination }
+        } else {
+            backgroundTaskDestination = destination
         }
     }
 
@@ -1928,7 +2031,7 @@ struct ContentView: View {
             Label("comic.rename".localized, systemImage: "pencil")
         }
 
-        if let folderURL = folderURL(for: comic) {
+        if !comic.isLocked, let folderURL = folderURL(for: comic) {
             ShareLink(item: folderURL) {
                 Label("comic.share".localized, systemImage: "square.and.arrow.up")
             }
@@ -1948,7 +2051,7 @@ struct ContentView: View {
                     library.setLocked(id: comic.id, isLocked: false)
                 }
             } else {
-                library.setLocked(id: comic.id, isLocked: true)
+                lockComicRequest = comic
             }
         } label: {
             Label(comic.isLocked ? "comic.unlock".localized : "comic.lock".localized, systemImage: comic.isLocked ? "lock.open" : "lock")
@@ -1982,31 +2085,35 @@ struct ContentView: View {
             Label("comic.rebuildThumbnail".localized, systemImage: "photo.on.rectangle.angled")
         }
 
-        Button {
-            HapticManager.shared.play(.medium)
-            if ocrIndexer.activeComicID == comic.id {
-                ocrIndexer.cancel()
-            } else {
-                ocrIndexer.start(comic)
-            }
-        } label: {
-            if ocrIndexer.activeComicID == comic.id {
-                Label("ocr.index.cancel".localized, systemImage: "xmark.circle")
-            } else {
-                Label("ocr.index.build".localized, systemImage: "text.magnifyingglass")
+        if !comic.isLocked {
+            Button {
+                HapticManager.shared.play(.medium)
+                if ocrIndexer.activeComicID == comic.id {
+                    ocrIndexer.cancel()
+                } else {
+                    ocrIndexer.start(comic)
+                }
+            } label: {
+                if ocrIndexer.activeComicID == comic.id {
+                    Label("ocr.index.cancel".localized, systemImage: "xmark.circle")
+                } else {
+                    Label("ocr.index.build".localized, systemImage: "text.magnifyingglass")
+                }
             }
         }
 
         Button {
             HapticManager.shared.play(.light)
-            offlineTranslationStartComic = comic
+            if comic.isLocked { authenticateLockedComic(comic) { offlineTranslationStartComic = comic } }
+            else { offlineTranslationStartComic = comic }
         } label: {
             Label("offlineTranslation.start".localized, systemImage: "text.bubble.fill")
         }
 
         Button {
             HapticManager.shared.play(.light)
-            offlineTranslationManagerComic = comic
+            if comic.isLocked { authenticateLockedComic(comic) { offlineTranslationManagerComic = comic } }
+            else { offlineTranslationManagerComic = comic }
         } label: {
             Label("offlineTranslation.manage".localized, systemImage: "list.bullet.rectangle")
         }
@@ -2049,7 +2156,7 @@ struct ContentView: View {
         return try? ComicManager.resolveBookmark(comic.bookmarkData)
     }
     
-    private func importComicsOrFolder(from urls: [URL], seriesID: UUID? = nil, securityBox: SecurityScopeBox? = nil) {
+    private func importComicsOrFolder(from urls: [URL], seriesID: UUID? = nil, securityBox: SecurityScopeBox? = nil, isWebUpload: Bool = false) {
         let taskID = backgroundTasks.begin(
             title: urls.count > 1 ? "import.itemsCount".localizedFormat(urls.count) : "import.importAndParse".localized,
             detail: urls.first?.lastPathComponent,
@@ -2057,129 +2164,74 @@ struct ContentView: View {
         )
         Task {
             var importedCount = 0
-            var failedCount = 0
-            var processedPDFCount = 0
-            var failureReason: String?
+            var existingCount = 0
+            var failures: [String] = []
+            var webOutcome: String?
             defer {
                 securityBox?.release()
-                Task { @MainActor in
-                    backgroundTasks.finish(taskID)
+                backgroundTasks.finish(taskID, importOutcome: webOutcome)
+                if isWebUpload, let directory = urls.first?.deletingLastPathComponent() {
+                    try? FileManager.default.removeItem(at: directory)
                 }
             }
 
-            let seriesDestinationRoot = await MainActor.run { () -> URL? in
-                guard let seriesID,
-                      let path = library.series.first(where: { $0.id == seriesID })?.libraryPath else { return nil }
+            @MainActor func destination(for id: UUID?) -> URL? {
+                guard let id, let path = library.series.first(where: { $0.id == id })?.libraryPath else { return nil }
                 return URL(fileURLWithPath: path, isDirectory: true)
             }
 
-            for (urlIndex, url) in urls.enumerated() {
-                await MainActor.run {
-                    backgroundTasks.update(
-                        taskID,
-                        detail: url.lastPathComponent,
-                        progress: Double(urlIndex) / Double(max(urls.count, 1))
-                    )
-                }
-                let isDirectory = await Task.detached(priority: .utility) {
-                    Self.isDirectoryURL(url)
-                }.value
-
-                if isDirectory {
-                    let folderInspection = await Task.detached(priority: .utility) {
-                        ComicManager.inspectImportFolder(url)
-                    }.value
-
-                    if !folderInspection.hasDirectImages && !folderInspection.importableChildren.isEmpty {
-                        let targetSeriesID = await MainActor.run { () -> UUID? in
-                            if let seriesID {
-                                return seriesID
-                            }
-                            return library.addSeries(title: url.lastPathComponent)?.id
-                        }
-
-                        guard let targetSeriesID else {
-                            failedCount += folderInspection.importableChildren.count
-                            continue
-                        }
-
-                        let targetRoot = await MainActor.run { () -> URL? in
-                            guard let path = library.series.first(where: { $0.id == targetSeriesID })?.libraryPath else { return nil }
-                            return URL(fileURLWithPath: path, isDirectory: true)
-                        }
-
-                        for (childIndex, childURL) in folderInspection.importableChildren.enumerated() {
-                            await MainActor.run {
-                                backgroundTasks.update(
-                                    taskID,
-                                    detail: childURL.lastPathComponent,
-                                    progress: Double(childIndex) / Double(max(folderInspection.importableChildren.count, 1))
-                                )
-                            }
-                            if let info = await LibraryImportService.importFileOrFolder(url: childURL, destinationRoot: targetRoot) {
-                                await MainActor.run {
-                                    library.addImported(info, seriesID: targetSeriesID)
-                                }
-                                importedCount += 1
-                            } else {
-                                if childURL.pathExtension.lowercased() == "pdf" {
-                                    processedPDFCount += 1
-                                    continue
-                                }
-                                failedCount += 1
-                                if urls.count == 1 {
-                                    failureReason = ComicManager.zipImportFailureReason(for: childURL)
-                                }
-                            }
-                        }
-                        continue
-                    }
-                }
-
-                if let info = await LibraryImportService.importFileOrFolder(url: url, destinationRoot: seriesDestinationRoot) {
-                    await MainActor.run {
-                        library.addImported(info, seriesID: seriesID)
-                    }
-                    importedCount += 1
-                } else {
-                    if url.pathExtension.lowercased() == "pdf" {
-                        processedPDFCount += 1
-                        continue
-                    }
-                    failedCount += 1
-                    if urls.count == 1 {
-                        failureReason = ComicManager.zipImportFailureReason(for: url)
-                    }
-                }
-            }
-
-            if processedPDFCount > 0 {
-                await library.syncLocalLibraryAsync()
-            }
-
-            await MainActor.run {
-                if importedCount == 0 && failedCount > 0 {
-                    HapticManager.shared.play(.error)
-                    importError = failureReason?.isEmpty == false ? failureReason! : "import.noReadableImages".localized
-                } else if failedCount > 0 {
-                    HapticManager.shared.play(.warning)
-                    if processedPDFCount > 0 {
-                        importError = "import.partialSuccessWithPDF".localizedFormat(importedCount, failedCount)
+            @MainActor func importItem(_ url: URL, into id: UUID?) async {
+                do {
+                    let info = try await LibraryImportService.importItem(url: url, destinationRoot: destination(for: id))
+                    if library.comics.contains(where: { $0.libraryPath == info.libraryPath }) {
+                        existingCount += 1
                     } else {
-                        importError = "import.partialSuccess".localizedFormat(importedCount, failedCount)
+                        library.addImported(info, seriesID: id)
+                        importedCount += 1
                     }
-                } else {
-                    HapticManager.shared.play(.success)
-                    if processedPDFCount > 0 {
-                        importInfo = processedPDFCount == 1
-                            ? "import.pdfProcessedSingle".localized
-                            : "import.pdfProcessed".localizedFormat(processedPDFCount)
-                    }
-                }
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                    selectedPage = .library
+                } catch {
+                    failures.append("\(url.lastPathComponent) — \(error.localizedDescription)")
                 }
             }
+
+            for (index, url) in urls.enumerated() {
+                backgroundTasks.update(taskID, detail: url.lastPathComponent, progress: Double(index) / Double(urls.count))
+                let inspection = await Task.detached(priority: .utility) {
+                    Self.isDirectoryURL(url) ? ComicManager.inspectImportFolder(url) : nil
+                }.value
+                if let inspection {
+                    for skipped in inspection.unsupportedArchives {
+                        failures.append("\(skipped.lastPathComponent) — \("import.unsupportedArchives".localizedFormat(1))")
+                    }
+                }
+                if let inspection, !inspection.hasDirectImages, !inspection.importableChildren.isEmpty {
+                    guard let target = seriesID ?? library.addSeries(title: url.lastPathComponent)?.id else {
+                        failures.append("\(url.lastPathComponent) — \("import.couldNotSave".localized)")
+                        continue
+                    }
+                    for child in inspection.importableChildren {
+                        backgroundTasks.update(taskID, detail: child.lastPathComponent)
+                        await importItem(child, into: target)
+                    }
+                } else {
+                    await importItem(url, into: seriesID)
+                }
+            }
+
+            let summary = "import.outcome".localizedFormat(importedCount, existingCount, failures.count)
+            if isWebUpload {
+                webOutcome = ([summary] + failures).joined(separator: "\n")
+            }
+            if failures.isEmpty {
+                HapticManager.shared.play(.success)
+                if !isWebUpload { importInfo = summary }
+            } else {
+                HapticManager.shared.play(importedCount == 0 ? .error : .warning)
+                if !isWebUpload {
+                    importError = ([summary] + failures + ["import.retryFailed".localized]).joined(separator: "\n")
+                }
+            }
+            selectedPage = .library
         }
     }
 
@@ -2638,7 +2690,8 @@ enum ShelfCardMetrics {
 
         let preferredWidth: CGFloat = 184
         let availableWidth = max(preferredWidth, containerWidth - horizontalPadding * 2)
-        let columnCount = max(3, Int((availableWidth + columnSpacing) / (preferredWidth + columnSpacing)))
+        let preferredColumns = Int((availableWidth + columnSpacing) / (preferredWidth + columnSpacing))
+        let columnCount = preferredColumns >= 3 ? preferredColumns : max(1, Int((availableWidth + columnSpacing) / (minimumColumnWidth + columnSpacing)))
         let width = floor((availableWidth - CGFloat(columnCount - 1) * columnSpacing) / CGFloat(columnCount))
         let columns = Array(repeating: GridItem(.fixed(width), spacing: columnSpacing), count: columnCount)
         return (columns, width)
@@ -2848,12 +2901,12 @@ struct SeriesListRow: View {
                     .lineLimit(2)
 
                 ProgressView(
-                    value: Double(comics.filter(\.hasBeenOpened).count),
+                    value: Double(comics.filter(ComicReadingProgress.isFinished).count),
                     total: Double(max(comics.count, 1))
                 )
                 .tint(!comics.isEmpty && comics.allSatisfy(ComicReadingProgress.isFinished) ? Color(red: 52.0 / 255, green: 199.0 / 255, blue: 89.0 / 255) : .accentColor)
 
-                Text("comic.chaptersPages".localizedFormat(comics.count, comics.reduce(0) { $0 + $1.totalPages }))
+                Text("series.finishedCount".localizedFormat(comics.filter(ComicReadingProgress.isFinished).count, comics.count))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2945,14 +2998,14 @@ struct SeriesCard: View {
                 .foregroundStyle(.primary)
 
             ProgressView(
-                value: Double(comics.filter(\.hasBeenOpened).count),
+                value: Double(comics.filter(ComicReadingProgress.isFinished).count),
                 total: Double(max(comics.count, 1))
             )
                 .tint(!comics.isEmpty && comics.allSatisfy(ComicReadingProgress.isFinished) ? Color(red: 52.0 / 255, green: 199.0 / 255, blue: 89.0 / 255) : .accentColor)
                 .frame(width: cardWidth, height: ShelfCardMetrics.progressHeight)
 
             HStack {
-                Text("comic.chaptersCount".localizedFormat(comics.count))
+                Text("series.finishedCount".localizedFormat(comics.filter(ComicReadingProgress.isFinished).count, comics.count))
                 Spacer()
                 Text("comic.pagesCount".localizedFormat(comics.reduce(0) { $0 + $1.totalPages }))
             }
@@ -3022,7 +3075,7 @@ struct ContinueReadingCard: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
-                Text("comic.continueReading".localized)
+                Text("comic.resumeAt".localizedFormat(min(comic.currentPageIndex + 1, max(1, comic.totalPages))))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
@@ -3093,14 +3146,20 @@ private struct ReadingStatisticsSnapshot {
         self.longestStreak = Self.longestStreak(readDays: readDays, calendar: calendar)
         self.sevenDayActivity = sevenDayActivity
         self.thirtyDayActivity = thirtyDayActivity
+        var secondsByBook: [UUID: Int] = [:]
+        var pagesByBook: [UUID: Int] = [:]
+        for day in activityDays {
+            for (id, seconds) in day.comicSeconds { secondsByBook[id, default: 0] += seconds }
+            for (id, pages) in day.comicPages { pagesByBook[id, default: 0] += pages }
+        }
         self.topComics = activeComics.sorted {
             let lhsID = $0.id
             let rhsID = $1.id
-            let lhsSeconds = activityDays.reduce(0) { $0 + ($1.comicSeconds[lhsID] ?? 0) }
-            let rhsSeconds = activityDays.reduce(0) { $0 + ($1.comicSeconds[rhsID] ?? 0) }
+            let lhsSeconds = secondsByBook[lhsID, default: 0]
+            let rhsSeconds = secondsByBook[rhsID, default: 0]
             if lhsSeconds != rhsSeconds { return lhsSeconds > rhsSeconds }
-            let lhsPages = activityDays.reduce(0) { $0 + ($1.comicPages[lhsID] ?? 0) }
-            let rhsPages = activityDays.reduce(0) { $0 + ($1.comicPages[rhsID] ?? 0) }
+            let lhsPages = pagesByBook[lhsID, default: 0]
+            let rhsPages = pagesByBook[rhsID, default: 0]
             if lhsPages != rhsPages { return lhsPages > rhsPages }
             return $0.lastReadAt > $1.lastReadAt
         }
@@ -3383,15 +3442,10 @@ private struct ReadingGoalCard: View {
     var body: some View {
         StatisticsCard(isRaised: true) {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label("stats.dailyGoalLabel".localized, systemImage: "target")
-                        .font(.headline)
-                    Spacer()
-                    Text("stats.goalPages".localizedFormat(roundedGoal))
-                        .font(.system(.headline, design: .rounded).weight(.bold))
-                        .monospacedDigit()
-                }
+                Label("stats.dailyGoalLabel".localized, systemImage: "target")
+                    .font(.headline)
 
+                Stepper("stats.goalPages".localizedFormat(roundedGoal), value: $goal, in: 0...5000, step: 10)
                 ReadingGoalArcControl(goal: $goal)
                     .frame(height: 106)
 
@@ -3919,6 +3973,11 @@ struct StorageManagerView: View {
                     LabeledContent("storage.seriesCount".localized, value: "\(library.series.count)")
                     LabeledContent("storage.comicCountLabel".localized, value: "\(library.comics.count)")
                     LabeledContent("storage.imagePages".localized, value: "\(estimatedPages)")
+                    if library.unsupportedLocalArchiveCount > 0 {
+                        Text("import.unsupportedArchives".localizedFormat(library.unsupportedLocalArchiveCount))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     Text(ComicManager.readableLocalLibraryAddress())
                         .font(.footnote)
                         .textSelection(.enabled)
@@ -3955,9 +4014,17 @@ struct StorageManagerView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(comic.title).lineLimit(1)
                                     if offlineDownloads.activeComicIDs.contains(comic.id) {
-                                        ProgressView(value: offlineDownloads.progress[comic.id] ?? 0)
+                                        if comic.sourceType == .opds {
+                                            ProgressView("offline.downloading".localized)
+                                        } else {
+                                            ProgressView(value: offlineDownloads.progress[comic.id] ?? 0)
+                                        }
                                     } else if offlineDownloads.queuedComicIDs.contains(comic.id) {
                                         Text("offline.queued".localized).font(.caption).foregroundStyle(.secondary)
+                                    } else if let failure = offlineDownloads.failureMessage(for: comic) {
+                                        Text(failure).font(.caption).foregroundStyle(.secondary)
+                                        Button("nav.retry".localized) { offlineDownloads.download(comic) }
+                                            .buttonStyle(.borderless)
                                     } else {
                                         Text("offline.available".localized).font(.caption).foregroundStyle(.secondary)
                                     }
@@ -3995,6 +4062,7 @@ struct StorageManagerView: View {
                 Button("nav.done".localized) { dismiss() }
             }
             .task {
+                await library.waitUntilLoaded()
                 offlineDownloads.removeOrphanedRecords(validComicIDs: Set(library.comics.map(\.id)))
                 await loadCacheSnapshot()
             }
@@ -4004,9 +4072,10 @@ struct StorageManagerView: View {
     private var offlineComics: [ComicBook] {
         library.comics
             .filter {
-                offlineDownloads.records[$0.id] != nil ||
+                !$0.isLocked && (offlineDownloads.records[$0.id] != nil ||
                 offlineDownloads.activeComicIDs.contains($0.id) ||
-                offlineDownloads.queuedComicIDs.contains($0.id)
+                offlineDownloads.queuedComicIDs.contains($0.id) ||
+                offlineDownloads.failureMessage(for: $0) != nil)
             }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }

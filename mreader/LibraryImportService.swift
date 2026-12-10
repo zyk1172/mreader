@@ -7,8 +7,22 @@ nonisolated enum LibraryImportService {
         await ComicManager.importFilesOrFolders(urls: urls)
     }
 
-    static func importFileOrFolder(url: URL, destinationRoot: URL? = nil) async -> ComicManager.ImportResult? {
-        await ComicManager.importFileOrFolder(url: url, destinationRoot: destinationRoot)
+    static func importItem(url: URL, destinationRoot: URL? = nil) async throws -> ComicManager.ImportResult {
+        try await Task.detached(priority: .utility) {
+            if url.pathExtension.lowercased() == "pdf" {
+                return try ComicManager.importPDF(url, destinationRoot: destinationRoot)
+            }
+            if let result = await ComicManager.importFileOrFolder(url: url, destinationRoot: destinationRoot) {
+                return result
+            }
+            throw ImportError(reason: ComicManager.zipImportFailureReason(for: url))
+        }.value
+    }
+
+    private struct ImportError: LocalizedError {
+        let reason: String
+
+        var errorDescription: String? { reason.isEmpty ? "import.noReadableImages".localized : reason }
     }
 
     static func scanLocalLibraryHierarchy() -> ComicManager.LibraryScanResult {

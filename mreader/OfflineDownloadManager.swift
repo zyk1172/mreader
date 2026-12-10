@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import SwiftUI
+import ImageIO
 import os
 
 nonisolated struct OfflineComicRecord: Codable, Equatable, Sendable {
@@ -253,8 +254,10 @@ final class OfflineDownloadManager: ObservableObject {
     @Published private(set) var progress: [UUID: Double] = [:]
     @Published private(set) var activeComicIDs: Set<UUID> = []
     @Published private(set) var queuedComicIDs: Set<UUID> = []
+    @Published private(set) var unfinished: [String: String] = [:]
     @Published private(set) var records: [UUID: OfflineComicRecord] = [:]
 
+    private let unfinishedKey = "mreader.offlineUnfinishedDownloads.v1"
     private let recordsKey = "mreader.offlineComicRecords.v1"
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var reconciliationTask: Task<Void, Never>? = nil
@@ -264,6 +267,7 @@ final class OfflineDownloadManager: ObservableObject {
     private let maximumConcurrentDownloads = 1
 
     private init() {
+        unfinished = UserDefaults.standard.dictionary(forKey: unfinishedKey) as? [String: String] ?? [:]
         if let data = UserDefaults.standard.data(forKey: recordsKey),
            let values = try? JSONDecoder().decode([OfflineComicRecord].self, from: data) {
             records = Dictionary(uniqueKeysWithValues: values.map { ($0.comicID, $0) })
@@ -271,14 +275,25 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     func isAvailableOffline(_ comic: ComicBook) -> Bool {
-        records[comic.id] != nil
+        comic.sourceType == .local || records[comic.id] != nil
+    }
+
+    func failureMessage(for comic: ComicBook) -> String? {
+        unfinished[comic.id.uuidString]?.localized
+    }
+
+    private func setUnfinished(_ key: String?, for id: UUID) {
+        unfinished[id.uuidString] = key
+        UserDefaults.standard.set(unfinished, forKey: unfinishedKey)
     }
 
     func download(_ comic: ComicBook) {
         guard comic.sourceType == .komga || comic.sourceType == .opds,
+              records[comic.id] == nil,
               tasks[comic.id] == nil,
               !queuedComicIDs.contains(comic.id) else { return }
         HapticManager.shared.play(.medium)
+        setUnfinished("offline.interrupted", for: comic.id)
         queue.append(comic)
         queuedComicIDs.insert(comic.id)
         progress[comic.id] = 0
@@ -297,6 +312,7 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     func cancel(_ comic: ComicBook) {
+        setUnfinished(nil, for: comic.id)
         queue.removeAll { $0.id == comic.id }
         queuedComicIDs.remove(comic.id)
         progress[comic.id] = nil
@@ -309,6 +325,7 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     func remove(_ comic: ComicBook) {
+        setUnfinished(nil, for: comic.id)
         if tasks[comic.id] != nil {
             pendingRemovals.insert(comic.id)
             records[comic.id] = nil
@@ -385,6 +402,7 @@ final class OfflineDownloadManager: ObservableObject {
             } else {
                 records[comic.id] = record
                 persistRecords()
+                setUnfinished(nil, for: comic.id)
                 progress[comic.id] = 1
                 HapticManager.shared.play(.success)
             }
@@ -392,7 +410,20 @@ final class OfflineDownloadManager: ObservableObject {
             cleanupPartialDownload(for: comic)
             HapticManager.shared.play(.warning)
         } catch {
-            cleanupPartialDownload(for: comic)
+            if !Task.isCancelled, ownerRegistry.canCommit(comicID: comic.id, ownerToken: ownerToken) {
+                let message: String
+                switch error {
+                case is URLError:
+                    message = "offline.failedNetwork"
+                case is CocoaError:
+                    message = "offline.failedStorage"
+                default:
+                    message = "offline.failedSource"
+                }
+                setUnfinished(message, for: comic.id)
+            } else {
+                cleanupPartialDownload(for: comic)
+            }
             MReaderLog.aiTransport.error(
                 "offline download failed comic=\(comic.id.uuidString, privacy: .public) reason=\(MReaderLog.describe(error), privacy: .public)"
             )
@@ -426,10 +457,18 @@ final class OfflineDownloadManager: ObservableObject {
         for pageIndex in 0..<pageCount {
             try Task.checkCancellation()
             let key = PageCacheKey(sourceID: sourceID, bookID: bookID, pageIndex: pageIndex)
-            guard let data = await RemotePageCache.shared.data(for: key, priority: .prefetch), !data.isEmpty else {
-                throw MediaSourceError.imageLoadFailed
+            let reusable = await Task.detached(priority: .utility) {
+                OfflinePageStore.data(for: key).map(Self.isCompleteImage) == true
+            }.value
+            if !reusable {
+                guard let data = await RemotePageCache.shared.data(for: key, priority: .prefetch) else {
+                    throw MediaSourceError.imageLoadFailed
+                }
+                try await Task.detached(priority: .utility) {
+                    guard Self.isCompleteImage(data) else { throw MediaSourceError.imageLoadFailed }
+                    try OfflinePageStore.store(data, for: key)
+                }.value
             }
-            try OfflinePageStore.store(data, for: key)
             progress[comic.id] = Double(pageIndex + 1) / Double(pageCount)
         }
         return OfflineComicRecord(
@@ -443,10 +482,20 @@ final class OfflineDownloadManager: ObservableObject {
         )
     }
 
+    private nonisolated static func isCompleteImage(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0 else { return false }
+        return CGImageSourceGetStatus(source) == .statusComplete
+    }
+
     private func downloadOPDS(_ comic: ComicBook) async throws -> OfflineComicRecord {
         guard let sourceID = comic.mediaSourceID,
               let publicationID = comic.remoteCoverID else { throw MediaSourceError.invalidResponse }
         let downloaded = try await OPDSProvider.downloadFile(for: comic)
+        guard let pages = await ComicManager.loadDownloadedRemotePages(from: downloaded), !pages.pages.isEmpty else {
+            throw MediaSourceError.invalidResponse
+        }
+        try Task.checkCancellation()
         let destination = try OfflinePageStore.storeOPDSFile(
             downloaded,
             sourceID: sourceID,
@@ -458,7 +507,7 @@ final class OfflineDownloadManager: ObservableObject {
             sourceID: sourceID,
             sourceTypeRaw: ComicSourceType.opds.rawValue,
             remoteID: publicationID,
-            pageCount: max(comic.totalPages, 1),
+            pageCount: pages.pages.count,
             fileName: destination.lastPathComponent,
             completedAt: Date()
         )

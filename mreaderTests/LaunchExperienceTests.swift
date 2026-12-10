@@ -62,9 +62,12 @@ struct LaunchExperienceTests {
         #expect(LaunchExperienceMetrics.fadeDuration == 0.20)
     }
 
-    @Test func launchCopyIsFixedChineseAcrossLaunchStages() {
-        #expect(LaunchExperienceCopy.brandLine == "MReader · 读懂每一页")
-        #expect(LaunchExperienceCopy.capabilitiesLine == "本地书架 · AI 翻译 · 沉浸阅读")
+    @Test func launchCopyMatchesTheStoryboardResources() {
+        let table = "LaunchScreen"
+        #expect(LaunchExperienceCopy.brandLine == Bundle.main.localizedString(forKey: "mainLabel.text", value: nil, table: table))
+        #expect(LaunchExperienceCopy.capabilitiesLine == Bundle.main.localizedString(forKey: "capabilitiesLabel.text", value: nil, table: table))
+        #expect(LaunchExperienceCopy.brandLine.hasPrefix("MReader"))
+        #expect(LaunchExperienceCopy.capabilitiesLine.contains("AI"))
     }
 
     @Test(arguments: [

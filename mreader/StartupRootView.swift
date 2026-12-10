@@ -6,13 +6,14 @@ struct StartupRootView: View {
     static let minimumCoverDurationNanoseconds = LaunchExperienceMetrics.minimumDisplayDurationNanoseconds
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var library = ComicLibraryStore()
     @StateObject private var launchState = AppLaunchState()
 
     var body: some View {
         ZStack {
             LaunchGradientBackground()
 
-            ContentView()
+            ContentView(library: library)
                 // Short shelf/statistics pages use pull-to-refresh ScrollViews. Let
                 // SwiftUI bounce only when content actually exceeds the viewport so
                 // dragging a short page cannot reveal a screenful of empty space.
@@ -37,7 +38,7 @@ struct StartupRootView: View {
             value: launchState.isVisible
         )
         .task {
-            await launchState.start {}
+            await launchState.start { await library.waitUntilLoaded() }
         }
     }
 }

@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 @MainActor
@@ -210,6 +211,8 @@ final class mreaderUITests: XCTestCase {
         // The xcresult now carries target-app memory delta and hitch-time telemetry
         // for a real Reader page transition without hard-coding simulator-specific
         // thresholds that would turn normal runner variance into false failures.
+        let progress = app.staticTexts["mreader.reader.progress"].firstMatch
+        XCTAssertTrue(progress.wait(for: \.label, toEqual: "1 / 5", timeout: timeout))
         let options = XCTMeasureOptions()
         options.iterationCount = 1
         options.invocationOptions = .manuallyStop
@@ -220,11 +223,54 @@ final class mreaderUITests: XCTestCase {
             ],
             options: options
         ) {
-            reader.swipeLeft()
+            swipeFromCenter(reader, direction: .left)
             stopMeasuring()
-            reader.swipeRight()
-            XCTAssertTrue(reader.exists)
+            XCTAssertTrue(progress.wait(for: \.label, toEqual: "2 / 5", timeout: timeout))
+            swipeFromCenter(reader, direction: .right)
+            XCTAssertTrue(progress.wait(for: \.label, toEqual: "1 / 5", timeout: timeout))
         }
+    }
+
+    func testVerticalPagingAdvancesAndReverses() {
+        assertPaging(argument: "-mreader-ui-testing-vertical", nextPage: 2, forward: .up, backward: .down)
+    }
+
+    func testRightToLeftPagingAdvancesAndReverses() {
+        assertPaging(argument: "-mreader-ui-testing-rtl", nextPage: 2, forward: .right, backward: .left)
+    }
+
+    func testDoublePagePagingAdvancesAndReverses() {
+        assertPaging(argument: "-mreader-ui-testing-double", nextPage: 3, forward: .left, backward: .right)
+    }
+
+    private func assertPaging(argument: String, nextPage: Int, forward: UISwipeGestureRecognizer.Direction, backward: UISwipeGestureRecognizer.Direction) {
+        let app = XCUIApplication()
+        app.launchArguments += ["-mreader-ui-testing", argument]
+        app.launch()
+        let openReader = element("mreader.shelf.uiTestingFixture", in: app)
+        XCTAssertTrue(openReader.waitForExistence(timeout: timeout))
+        openReader.tap()
+
+        let reader = element("mreader.reader.root", in: app)
+        let progress = app.staticTexts["mreader.reader.progress"].firstMatch
+        XCTAssertTrue(progress.wait(for: \.label, toEqual: "1 / 5", timeout: timeout))
+        swipeFromCenter(reader, direction: forward)
+        XCTAssertTrue(progress.wait(for: \.label, toEqual: "\(nextPage) / 5", timeout: timeout))
+        swipeFromCenter(reader, direction: backward)
+        XCTAssertTrue(progress.wait(for: \.label, toEqual: "1 / 5", timeout: timeout))
+    }
+
+    private func swipeFromCenter(_ reader: XCUIElement, direction: UISwipeGestureRecognizer.Direction) {
+        let start: CGVector
+        let end: CGVector
+        switch direction {
+        case .up: (start, end) = (CGVector(dx: 0.5, dy: 0.62), CGVector(dx: 0.5, dy: 0.27))
+        case .down: (start, end) = (CGVector(dx: 0.5, dy: 0.27), CGVector(dx: 0.5, dy: 0.62))
+        case .left: (start, end) = (CGVector(dx: 0.8, dy: 0.44), CGVector(dx: 0.2, dy: 0.44))
+        default: (start, end) = (CGVector(dx: 0.2, dy: 0.44), CGVector(dx: 0.8, dy: 0.44))
+        }
+        reader.coordinate(withNormalizedOffset: start)
+            .press(forDuration: 0.05, thenDragTo: reader.coordinate(withNormalizedOffset: end))
     }
 
     @MainActor
