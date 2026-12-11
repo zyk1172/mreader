@@ -207,9 +207,10 @@ MReader 使用统一的 `HapticManager` 管理触感反馈，并允许用户全�
 
 ## 启动与性能
 
-当前启动流程使用独立的 `StartupRootView`。启动遮罩在本地书架就绪时结束，同时底层 `ContentView` 已经开始加载本地书架、远程源状态、iCloud 数据和后台维护任务，因此遮罩不是简单地让 App 空等。
-
-遮罩期间关闭底层首屏动画与交互，避免首次加载时多轮数据更新把 SwiftUI 大标题或书架布局停在中间状态。
+1. iOS 显示静态 `LaunchScreen.storyboard`。`StartupRootView` 的首帧复用底色、图标位置与文案，让系统页和等待页顺接。[Apple 启动指引](https://developer.apple.com/design/human-interface-guidelines/launching)
+2. 等待页显示时，真实书架在下方准备本地快照。快照就绪立即开始转场，远程源、iCloud 和维护任务继续在后台运行。
+3. 等待页的图标围绕自身中心放大到 1.28 倍，等待页在 340 毫秒内淡出并显露书架。底部文案原位淡出。开启「减少动态效果」时，等待页在 160 毫秒内原位淡出。[Apple 动效指引](https://developer.apple.com/design/human-interface-guidelines/motion)
+4. SwiftUI 的动画完成回调移除遮罩，恢复首页触摸和辅助功能。冷启动的 UI 测试检查书架可见、遮罩消失和标签栏可交互。[SwiftUI 动画完成回调](https://developer.apple.com/documentation/swiftui/withanimation(_:completioncriteria:_:completion:))
 
 其他已经采用的性能策略包括：
 

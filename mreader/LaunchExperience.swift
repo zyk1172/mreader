@@ -1,10 +1,7 @@
 import Combine
 import SwiftUI
 
-/// Shared geometry and timing constants used by both the system launch
-/// storyboard and the first SwiftUI frame. Keeping the values here makes a
-/// change to the launch composition explicit instead of letting the two
-/// launch stages drift apart.
+/// Geometry matching LaunchScreen.storyboard, plus the SwiftUI reveal timing.
 nonisolated enum LaunchExperienceMetrics {
     static let backgroundColorName = "LaunchBackground"
     static let glyphImageName = "LaunchGlyph"
@@ -12,14 +9,30 @@ nonisolated enum LaunchExperienceMetrics {
     static let artworkPointSize: CGFloat = 108
     static let brandBottomPadding: CGFloat = 28
     static let labelSpacing: CGFloat = 5
-    static let minimumDisplayDurationNanoseconds: UInt64 = 0
-    static let fadeDuration: Double = 0.20
+    static let expandedScale: CGFloat = 1.28
+    static let revealDuration: Double = 0.34
+    static let reducedMotionFadeDuration: Double = 0.16
     static let overlayAccessibilityIdentifier = "mreader.launch.overlay"
+
+    static func revealAnimation(reduceMotion: Bool) -> Animation {
+        if reduceMotion {
+            return .easeOut(duration: reducedMotionFadeDuration)
+        }
+        return .timingCurve(0.32, 0, 0.48, 1, duration: revealDuration)
+    }
 }
 
 nonisolated enum LaunchPhase: Equatable {
     case launching
+    case revealing
     case ready
+
+    var showsOverlay: Bool { self != .ready }
+    var overlayOpacity: Double { self == .launching ? 1 : 0 }
+
+    func overlayScale(reduceMotion: Bool) -> CGFloat {
+        self == .revealing && !reduceMotion ? LaunchExperienceMetrics.expandedScale : 1
+    }
 }
 
 nonisolated enum LaunchExperienceCopy {
@@ -27,50 +40,33 @@ nonisolated enum LaunchExperienceCopy {
     static let capabilitiesLine = NSLocalizedString("capabilitiesLabel.text", tableName: "LaunchScreen", comment: "Launch subtitle")
 }
 
-/// Coordinates the minimum brand exposure with the local state required for
-/// the first usable shelf frame. Network maintenance and other background
-/// work remain outside this gate.
+/// Holds the cover until the local shelf is ready and the reveal has finished.
 @MainActor
 final class AppLaunchState: ObservableObject {
     @Published private(set) var phase: LaunchPhase = .launching
 
-    private let minimumDisplayDurationNanoseconds: UInt64
-    private var hasStarted = false
+    func start(animation: Animation?, prepare: @MainActor () async -> Void) async {
+        guard phase == .launching, !Task.isCancelled else { return }
+        await prepare()
+        // A replacement view task may have finished preparing the same shelf.
+        guard phase == .launching, !Task.isCancelled else { return }
 
-    init(
-        minimumDisplayDurationNanoseconds: UInt64 = LaunchExperienceMetrics.minimumDisplayDurationNanoseconds
-    ) {
-        self.minimumDisplayDurationNanoseconds = minimumDisplayDurationNanoseconds
-    }
-
-    var isVisible: Bool {
-        phase == .launching
-    }
-
-    func start(prepare: @escaping @MainActor () async -> Void) async {
-        guard !hasStarted else { return }
-        hasStarted = true
-
-        async let minimumDurationElapsed = Self.wait(
-            nanoseconds: minimumDisplayDurationNanoseconds
-        )
-        async let startupReady = prepare()
-        _ = await (minimumDurationElapsed, startupReady)
-
-        guard !Task.isCancelled else { return }
-        phase = .ready
-    }
-
-    nonisolated private static func wait(nanoseconds: UInt64) async {
-        try? await Task.sleep(nanoseconds: nanoseconds)
+        withAnimation(animation, completionCriteria: .removed) {
+            phase = .revealing
+        } completion: {
+            self.phase = .ready
+        }
     }
 }
 
 struct LaunchOverlayView: View {
+    let phase: LaunchPhase
+    let reduceMotion: Bool
+
     var body: some View {
         GeometryReader { proxy in
             ZStack {
-                LaunchGradientBackground()
+                Color(LaunchExperienceMetrics.backgroundColorName)
 
                 Image(LaunchExperienceMetrics.glyphImageName)
                     .resizable()
@@ -83,19 +79,22 @@ struct LaunchOverlayView: View {
                         x: proxy.size.width * 0.5,
                         y: proxy.size.height * LaunchExperienceMetrics.artworkVerticalRatio
                     )
-
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
+            .scaleEffect(
+                phase.overlayScale(reduceMotion: reduceMotion),
+                anchor: UnitPoint(x: 0.5, y: LaunchExperienceMetrics.artworkVerticalRatio)
+            )
             .overlay(alignment: .bottom) {
                 VStack(spacing: LaunchExperienceMetrics.labelSpacing) {
                     Text(verbatim: LaunchExperienceCopy.brandLine)
-                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(Color(red: 0.118, green: 0.145, blue: 0.188))
                         .lineLimit(1)
                         .minimumScaleFactor(0.78)
 
                     Text(verbatim: LaunchExperienceCopy.capabilitiesLine)
-                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(Color(red: 0.400, green: 0.447, blue: 0.518))
                         .lineLimit(1)
                         .minimumScaleFactor(0.62)
@@ -105,23 +104,11 @@ struct LaunchOverlayView: View {
                 // edge during the handoff from the system launch storyboard.
                 .padding(.bottom, LaunchExperienceMetrics.brandBottomPadding)
             }
+            .clipped()
         }
         .ignoresSafeArea()
+        .opacity(phase.overlayOpacity)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier(LaunchExperienceMetrics.overlayAccessibilityIdentifier)
-    }
-}
-
-struct LaunchGradientBackground: View {
-    var body: some View {
-        LinearGradient(
-            colors: [
-                Color(red: 0.984, green: 0.992, blue: 1.000),
-                Color(red: 0.863, green: 0.890, blue: 0.925)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-        .ignoresSafeArea()
     }
 }

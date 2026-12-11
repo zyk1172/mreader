@@ -3,15 +3,14 @@ import SwiftUI
 /// Keeps the real shelf alive behind the branded launch overlay so startup work can
 /// progress without exposing intermediate NavigationStack/TabView layout states.
 struct StartupRootView: View {
-    static let minimumCoverDurationNanoseconds = LaunchExperienceMetrics.minimumDisplayDurationNanoseconds
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var library = ComicLibraryStore()
     @StateObject private var launchState = AppLaunchState()
 
     var body: some View {
         ZStack {
-            LaunchGradientBackground()
+            Color(LaunchExperienceMetrics.backgroundColorName)
+                .ignoresSafeArea()
 
             ContentView(library: library)
                 // Short shelf/statistics pages use pull-to-refresh ScrollViews. Let
@@ -19,26 +18,23 @@ struct StartupRootView: View {
                 // dragging a short page cannot reveal a screenful of empty space.
                 .scrollBounceBehavior(.basedOnSize)
                 .transaction { transaction in
-                    if launchState.isVisible {
+                    if launchState.phase.showsOverlay {
                         transaction.animation = nil
                         transaction.disablesAnimations = true
                     }
                 }
-                .allowsHitTesting(!launchState.isVisible)
-                .accessibilityHidden(launchState.isVisible)
+                .allowsHitTesting(!launchState.phase.showsOverlay)
+                .accessibilityHidden(launchState.phase.showsOverlay)
 
-            if launchState.isVisible {
-                LaunchOverlayView()
-                    .transition(.opacity)
+            if launchState.phase.showsOverlay {
+                LaunchOverlayView(phase: launchState.phase, reduceMotion: reduceMotion)
                     .zIndex(1)
             }
         }
-        .animation(
-            reduceMotion ? nil : .easeOut(duration: LaunchExperienceMetrics.fadeDuration),
-            value: launchState.isVisible
-        )
-        .task {
-            await launchState.start { await library.waitUntilLoaded() }
+        .task(id: reduceMotion) {
+            await launchState.start(animation: LaunchExperienceMetrics.revealAnimation(reduceMotion: reduceMotion)) {
+                await library.waitUntilLoaded()
+            }
         }
     }
 }
