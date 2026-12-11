@@ -65,7 +65,7 @@ actor OCRSearchIndex {
         loadIfNeeded()
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return [] }
-        let titles = Dictionary(uniqueKeysWithValues: comics.map { ($0.id, $0.title) })
+        let titles = Dictionary(uniqueKeysWithValues: comics.filter { !$0.isLocked }.map { ($0.id, $0.title) })
         return records.values.compactMap { record in
             guard let title = titles[record.comicID],
                   let range = record.text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
@@ -86,6 +86,12 @@ actor OCRSearchIndex {
             }
             return $0.pageIndex < $1.pageIndex
         }
+    }
+
+    func indexedPageCount(for comics: [ComicBook]) -> Int {
+        loadIfNeeded()
+        let ids = Set(comics.filter { !$0.isLocked }.map(\.id))
+        return records.values.lazy.filter { ids.contains($0.comicID) }.count
     }
 
     func indexedPageCount(for comicID: UUID) -> Int {
@@ -165,6 +171,7 @@ final class OCRLibraryIndexer: ObservableObject {
     private init() {}
 
     func start(_ comic: ComicBook) {
+        guard !comic.isLocked else { return }
         task?.cancel()
         let generation = UUID()
         runID = generation
@@ -233,7 +240,15 @@ struct OCRSearchView: View {
     let comics: [ComicBook]
     let onOpen: (OCRSearchResult) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
+    @State private var query: String
+    @State private var indexedPages: Int?
+    @State private var searchedQuery: String?
+
+    init(comics: [ComicBook], initialQuery: String = "", onOpen: @escaping (OCRSearchResult) -> Void) {
+        self.comics = comics
+        self.onOpen = onOpen
+        _query = State(initialValue: initialQuery)
+    }
     @State private var results: [OCRSearchResult] = []
 
     var body: some View {
@@ -241,8 +256,14 @@ struct OCRSearchView: View {
             Group {
                 if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ContentUnavailableView("ocr.search.prompt".localized, systemImage: "text.magnifyingglass")
+                } else if searchedQuery != query {
+                    ProgressView()
                 } else if results.isEmpty {
-                    ContentUnavailableView.search(text: query)
+                    if indexedPages == 0 {
+                        ContentUnavailableView("ocr.search.noIndex".localized, systemImage: "doc.text.magnifyingglass")
+                    } else {
+                        ContentUnavailableView.search(text: query)
+                    }
                 } else {
                     List(results) { result in
                         Button {
@@ -262,8 +283,24 @@ struct OCRSearchView: View {
             .navigationTitle("ocr.search.title".localized)
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "ocr.search.placeholder".localized)
-            .onChange(of: query) { _, value in
-                Task { results = await OCRRuntimeService.search(value, comics: comics) }
+            .safeAreaInset(edge: .top) {
+                if let indexedPages {
+                    Text("ocr.search.indexCoverage".localizedFormat(indexedPages, comics.reduce(0) { $0 + $1.totalPages }))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity)
+                        .background(.bar)
+                }
+            }
+            .task(id: query) {
+                let value = query
+                let count = await OCRSearchIndex.shared.indexedPageCount(for: comics)
+                let matches = await OCRRuntimeService.search(value, comics: comics)
+                guard !Task.isCancelled, value == query else { return }
+                indexedPages = count
+                results = matches
+                searchedQuery = value
             }
             .toolbar {
                 Button("nav.done".localized) { dismiss() }

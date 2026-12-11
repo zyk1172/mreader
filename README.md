@@ -75,7 +75,7 @@ MReader 会保留用户已有的目录结构。根目录中可以同时存在独
 当前主要支持：
 
 - **ZIP / CBZ**：递归识别压缩包中的图片目录，按需读取页面，不需要一次解压整本漫画。
-- **PDF**：按页渲染，并在滚动模式中保存实际阅读位置。
+- **PDF**：导入后保留原文件，阅读时按页渲染，并在滚动模式中保存实际阅读位置。
 - **图片文件夹**：按自然顺序识别常见漫画图片。
 - **EPUB**：主要面向图片型漫画 EPUB。
 
@@ -106,7 +106,8 @@ OPDS Provider 可以读取远程目录与出版物，并与本地、Komga 内容
 远程漫画支持持久化离线内容：
 
 - Komga：保存完整页集合并校验页面是否齐全。
-- OPDS：保存对应出版物文件。
+- OPDS：保存前验证出版物可以打开，下载时显示不定进度。
+- 存储管理保留失败和中断项，可以重试。Komga 重试复用已校验的页面。
 - 离线内容存放在 Application Support，并排除在系统备份之外，避免无意中把大量可重新下载内容同步到云端。
 
 ![远程缓存](docs/images/12-remote-cache.png)
@@ -184,7 +185,7 @@ MReader 支持把漫画页面加入后台翻译任务并持久化结果，使已
 
 ### 局域网上传
 
-开启“局域网上传”后，同一局域网中的浏览器可以向设备上传漫画文件。上传过程采用流式写入临时文件的方式，降低大文件上传时的峰值内存占用。
+开启“局域网上传”后，同一局域网中的浏览器可以向设备上传漫画文件。单文件上限为 300 MiB，浏览器显示传输进度。文件送达后，在 App 的后台任务里查看最终导入结果。上传过程采用流式写入临时文件的方式，降低大文件上传时的峰值内存占用。
 
 ![网页导入](docs/images/13-web-import.png)
 
@@ -206,9 +207,10 @@ MReader 使用统一的 `HapticManager` 管理触感反馈，并允许用户全�
 
 ## 启动与性能
 
-当前启动流程使用独立的 `StartupRootView`。启动遮罩至少保持 **1.5 秒**，同时底层 `ContentView` 已经开始加载本地书架、远程源状态、iCloud 数据和后台维护任务，因此遮罩不是简单地让 App 空等。
-
-遮罩期间关闭底层首屏动画与交互，避免首次加载时多轮数据更新把 SwiftUI 大标题或书架布局停在中间状态。
+1. iOS 显示静态 `LaunchScreen.storyboard`。`StartupRootView` 的首帧复用底色、图标位置与文案，让系统页和等待页顺接。[Apple 启动指引](https://developer.apple.com/design/human-interface-guidelines/launching)
+2. 等待页显示时，真实书架在下方准备本地快照。快照就绪立即开始转场，远程源、iCloud 和维护任务继续在后台运行。
+3. 等待页的图标围绕自身中心放大到 1.28 倍，等待页在 340 毫秒内淡出并显露书架。底部文案原位淡出。开启「减少动态效果」时，等待页在 160 毫秒内原位淡出。[Apple 动效指引](https://developer.apple.com/design/human-interface-guidelines/motion)
+4. SwiftUI 的动画完成回调移除遮罩，恢复首页触摸和辅助功能。冷启动的 UI 测试检查书架可见、遮罩消失和标签栏可交互。[SwiftUI 动画完成回调](https://developer.apple.com/documentation/swiftui/withanimation(_:completioncriteria:_:completion:))
 
 其他已经采用的性能策略包括：
 

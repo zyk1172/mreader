@@ -7,6 +7,8 @@ import os
 struct ReaderContainerView: View {
     @State private var comic: ComicBook
     let showsControlsForTesting: Bool
+    let nextComic: ComicBook?
+    let onOpenNext: ((ComicBook) -> Void)?
     let onComicUpdate: (ComicBook) -> Void
     @State private var manager = ComicManager()
     @State private var isLoaded = false
@@ -15,10 +17,14 @@ struct ReaderContainerView: View {
     init(
         comic: ComicBook,
         showsControlsForTesting: Bool = false,
+        nextComic: ComicBook? = nil,
+        onOpenNext: ((ComicBook) -> Void)? = nil,
         onComicUpdate: @escaping (ComicBook) -> Void
     ) {
         _comic = State(initialValue: comic)
         self.showsControlsForTesting = showsControlsForTesting
+        self.nextComic = nextComic
+        self.onOpenNext = onOpenNext
         self.onComicUpdate = onComicUpdate
     }
     
@@ -28,7 +34,9 @@ struct ReaderContainerView: View {
                 ReaderView(
                     manager: manager,
                     comic: $comic,
-                    showsControlsForTesting: showsControlsForTesting
+                    showsControlsForTesting: showsControlsForTesting,
+                    nextComic: nextComic,
+                    onOpenNext: onOpenNext
                 ) { updatedComic in
                     onComicUpdate(updatedComic)
                 }
@@ -1361,9 +1369,14 @@ struct ReaderView: View {
     var manager: ComicManager
     @Binding var comic: ComicBook
     let showsControlsForTesting: Bool
+    let nextComic: ComicBook?
+    let onOpenNext: ((ComicBook) -> Void)?
     let onComicUpdate: (ComicBook) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var readerHasFocus: Bool
+    @AppStorage("reader_controls_discovered") private var readerControlsDiscovered = false
     
     @AppStorage("translation_target_language") private var translationTargetLanguage = TranslationTargetLanguage.simplifiedChinese.rawValue
     @AppStorage("translation_style_instructions") private var translationStyleInstructions = AITranslator.defaultTranslationStyleInstructions
@@ -1375,11 +1388,13 @@ struct ReaderView: View {
     @AppStorage("ocr_local_recognition_mode") private var ocrRecognitionModeRaw = OCRRecognitionMode.adaptive.rawValue
     @AppStorage("translation_color_style") private var translationColorStyleRaw = TranslationColorStyle.contrast.rawValue
     @AppStorage("translation_use_apple_low_latency") private var useAppleLowLatency = false
+    @AppStorage("translation_reader_device_only") private var readerDeviceOnly = false
     @AppStorage(MangaVisionHardCaseFeature.shortcutDefaultsKey) private var showMangaVisionFeedbackShortcut = false
     @AppStorage(MangaVisionHardCaseImageRetentionPolicy.defaultsKey) private var mangaVisionHardCaseRetentionPolicyRaw = MangaVisionHardCaseImageRetentionPolicy.developmentDefault.rawValue
     @State private var currentPageIndex: Int
     @State private var progressScrubPageIndex: Int?
     @State private var isProgressScrubbing = false
+    @State private var lastScrubHapticAt = Date.distantPast
     @State private var showControls: Bool = false
     @State private var showComicSettings = false
     @State private var showMangaVisionFeedbackSheet = false
@@ -1389,9 +1404,13 @@ struct ReaderView: View {
     @State private var showOfflineTranslationStart = false
     @State private var showOfflineTranslationManager = false
     @State private var translateRequestID = UUID()
+    @State private var showTranslationRoute = false
+    @AppStorage("reader_confirmed_translation_route") private var confirmedTranslationRoute = ""
     @State private var ocrMagnifyRequestID = UUID()
     @State private var isOCRMagnificationVisible = false
     @State private var pageTurnDirection = 1
+    @State private var guidedPanelKeyboardTurn: ReaderKeyboardTurn?
+    @State private var atFinalGuidedPanel = false
     @State private var jumpPageText = ""
     @State private var scrollJumpRequestID = UUID()
     @State private var didRecordReaderOpen = false
@@ -1429,12 +1448,30 @@ struct ReaderView: View {
         ReadingDirection(rawValue: comic.readingDirectionRaw) ?? .leftToRight
     }
 
+    private var horizontalControlsAreRTL: Bool {
+        PageTurnPolicy.leftSideAdvances(vertical: readingMode == .verticalPage, rtl: readingDirection == .rightToLeft)
+    }
+
+    private var isOnLastPage: Bool {
+        guard !manager.pages.isEmpty else { return false }
+        if readingMode == .guidedPanel { return atFinalGuidedPanel }
+        return furthestVisiblePageIndex(from: currentPageIndex) >= manager.pages.count - 1
+    }
+
+    private func furthestVisiblePageIndex(from pageIndex: Int) -> Int {
+        ReaderProgressPolicy.furthestVisiblePageIndex(
+            from: pageIndex,
+            pageCount: manager.pages.count,
+            isDoublePage: readingMode == .doublePage
+        )
+    }
+
     private var guidedPanelReadingDirection: ReadingDirection {
         ReadingDirection(rawValue: comic.guidedPanelReadingDirectionRaw) ?? readingDirection
     }
 
     private var pageTurnAnimation: PageTurnAnimation {
-        PageTurnAnimation(rawValue: comic.pageTurnAnimationRaw) ?? .slide
+        reduceMotion ? .none : (PageTurnAnimation(rawValue: comic.pageTurnAnimationRaw) ?? .slide)
     }
 
     private var imageFitMode: ImageFitMode {
@@ -1514,12 +1551,16 @@ struct ReaderView: View {
         manager: ComicManager,
         comic: Binding<ComicBook>,
         showsControlsForTesting: Bool = false,
+        nextComic: ComicBook? = nil,
+        onOpenNext: ((ComicBook) -> Void)? = nil,
         onComicUpdate: @escaping (ComicBook) -> Void
     ) {
         let initialComic = comic.wrappedValue
         self.manager = manager
         self._comic = comic
         self.showsControlsForTesting = showsControlsForTesting
+        self.nextComic = nextComic
+        self.onOpenNext = onOpenNext
         self.onComicUpdate = onComicUpdate
         let maxIndex = max(0, manager.pages.count - 1)
         _currentPageIndex = State(initialValue: min(max(initialComic.currentPageIndex, 0), maxIndex))
@@ -1554,6 +1595,8 @@ struct ReaderView: View {
                     pages: manager.pages,
                     currentPageIndex: $currentPageIndex,
                     readingDirection: guidedPanelReadingDirection,
+                    keyboardTurn: guidedPanelKeyboardTurn,
+                    atFinalPanel: $atFinalGuidedPanel,
                     comic: comic,
                     translateRequestID: translateRequestID,
                     ocrMagnifyRequestID: ocrMagnifyRequestID,
@@ -1584,7 +1627,7 @@ struct ReaderView: View {
                     onShowControls: showControlsIfNeeded,
                     onHideControls: hideControls
                 )
-                .environment(\.layoutDirection, readingDirection == .rightToLeft ? .rightToLeft : .leftToRight)
+                .environment(\.layoutDirection, .leftToRight)
                 .ignoresSafeArea()
             } else if readingMode == .doublePage {
                 DoublePageReader(
@@ -1604,7 +1647,7 @@ struct ReaderView: View {
                     onShowControls: showControlsIfNeeded,
                     onHideControls: hideControls
                 )
-                .environment(\.layoutDirection, readingDirection == .rightToLeft ? .rightToLeft : .leftToRight)
+                .environment(\.layoutDirection, .leftToRight)
                 .ignoresSafeArea()
             } else {
                 ContinuousScrollReader(
@@ -1631,7 +1674,7 @@ struct ReaderView: View {
             }
 
             if isAITranslationInProgress,
-               aiTranslationBorderProgressEnabled,
+               aiTranslationBorderProgressEnabled, !reduceMotion,
                TranslationProgressEffect(rawValue: aiTranslationProgressEffectRaw) == .marquee {
                 AppleIntelligenceGlowBorder(
                     cornerRadius: 36,
@@ -1648,12 +1691,12 @@ struct ReaderView: View {
             TwoFingerSwipeDownDismissView(
                 onProgress: { progress in
                     guard !isDismissAnimating else { return }
-                    dismissGestureProgress = progress
+                    if !reduceMotion { dismissGestureProgress = progress }
                     recordReaderInteraction()
                 },
                 onCancel: {
                     guard !isDismissAnimating else { return }
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84)) {
                         dismissGestureProgress = 0
                     }
                 },
@@ -1671,16 +1714,40 @@ struct ReaderView: View {
 
             ReaderPageTapOverlay(
                 isEnabled: (readingMode == .horizontalPage || readingMode == .verticalPage || readingMode == .doublePage) && !showControls && !showComicSettings,
-                onPreviousPage: previousContainerPage,
-                onNextPage: nextContainerPage,
+                onPreviousPage: horizontalControlsAreRTL ? nextContainerPage : previousContainerPage,
+                onNextPage: horizontalControlsAreRTL ? previousContainerPage : nextContainerPage,
                 onLongPress: {
                     guard comic.isAITranslationEnabled else { return }
-                    HapticManager.shared.play(.medium)
-                    translateRequestID = UUID()
+                    requestPageTranslation()
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
+
+            if isAITranslationInProgress && reduceMotion {
+                Label("reader.translatingPage".localized, systemImage: "character.bubble")
+                    .font(.caption.weight(.semibold))
+                    .padding(8)
+                    .background(.regularMaterial, in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, areReaderControlsVisible ? 192 : 8)
+                    .allowsHitTesting(false)
+                    .zIndex(23)
+            }
+
+            if !areReaderControlsVisible && !readerControlsDiscovered && !isBurnInProtectionLocked {
+                Button(action: showControlsIfNeeded) {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("reader.showControls".localized)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(12)
+                .zIndex(20)
+            }
 
             if areReaderControlsVisible {
                 GeometryReader { proxy in
@@ -1702,12 +1769,15 @@ struct ReaderView: View {
                 GeometryReader { proxy in
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
+                        if isOnLastPage {
+                            chapterEndButton
+                        }
                         readerProgressOverlay
                             .padding(.bottom, max(proxy.safeAreaInsets.bottom, 6))
                     }
                     .ignoresSafeArea(edges: .bottom)
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 .zIndex(22)
             }
 
@@ -1765,8 +1835,43 @@ struct ReaderView: View {
         .navigationBarBackButtonHidden(true) // 核心：拦截原生左侧边缘的滑动返回手势
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("mreader.reader.root")
+        .focusable(interactions: .edit)
+        .focused($readerHasFocus)
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .space, .escape]) { press in
+            guard !showComicSettings, !showBookmarkNoteAlert, !isBurnInProtectionLocked,
+                  !showOfflineTranslationStart, !showOfflineTranslationManager, !showMangaVisionFeedbackSheet else { return .ignored }
+            if press.key == .escape {
+                if showControls { hideControls() } else { dismiss() }
+            } else {
+                let advancesFromLeft = readingMode == .guidedPanel
+                    ? guidedPanelReadingDirection == .rightToLeft : horizontalControlsAreRTL
+                let forward = press.key == .space || ((press.key == .leftArrow) == advancesFromLeft)
+                if readingMode == .guidedPanel {
+                    guidedPanelKeyboardTurn = ReaderKeyboardTurn(forward: forward)
+                } else if readingMode == .continuousScroll || readingMode == .infiniteScroll {
+                    jumpToPageIndex(currentPageIndex + (forward ? 1 : -1), dismissSettings: false)
+                } else if forward {
+                    nextContainerPage()
+                } else {
+                    previousContainerPage()
+                }
+            }
+            return .handled
+        }
         .defersSystemGestures(on: .horizontal) // 将水平滑动优先级完全交给翻页
         .toolbar(.hidden, for: .navigationBar)
+        .confirmationDialog("reader.translatePage".localized, isPresented: $showTranslationRoute, titleVisibility: .visible) {
+            Button("reader.translatePage".localized) { beginPageTranslation() }
+            Button("reader.translateOnDevice".localized) {
+                readerDeviceOnly = true
+                beginPageTranslation()
+            }
+        } message: {
+            Text(translationRouteMessage)
+        }
+        .onChange(of: readerDeviceOnly) { _, _ in
+            scheduleTranslationPrefetch(around: currentPageIndex)
+        }
         .sheet(isPresented: $showComicSettings) {
             comicSettingsSheet
         }
@@ -1823,6 +1928,7 @@ struct ReaderView: View {
             if translationTargetLanguage != migratedLanguage {
                 translationTargetLanguage = migratedLanguage
             }
+            readerHasFocus = true
             if showsControlsForTesting {
                 showControls = true
             }
@@ -1951,7 +2057,11 @@ struct ReaderView: View {
                 let previousIndex = progressScrubPageIndex ?? currentPageIndex
                 guard nextIndex != previousIndex else { return }
                 progressScrubPageIndex = nextIndex
-                HapticManager.shared.play(.selection)
+                let now = Date()
+                if now.timeIntervalSince(lastScrubHapticAt) >= 0.09 {
+                    lastScrubHapticAt = now
+                    HapticManager.shared.play(.selection)
+                }
             }
         )
     }
@@ -1980,8 +2090,15 @@ struct ReaderView: View {
                     proxy.scrollTo(displayedProgressPageIndex, anchor: .center)
                 }
                 .onChange(of: displayedProgressPageIndex) { _, newValue in
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    guard !isProgressScrubbing else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                         proxy.scrollTo(newValue, anchor: .center)
+                    }
+                }
+                .onChange(of: isProgressScrubbing) { _, scrubbing in
+                    guard !scrubbing else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                        proxy.scrollTo(displayedProgressPageIndex, anchor: .center)
                     }
                 }
             }
@@ -2136,13 +2253,9 @@ struct ReaderView: View {
                     .accessibilityIdentifier("mreader.reader.ocrAction")
                 }
 
-                if comic.isAITranslationEnabled {
-                    Button {
-                        HapticManager.shared.play(.light)
-                        translateRequestID = UUID()
-                    } label: {
-                        Text("AI")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                Button(action: requestPageTranslation) {
+                        Image(systemName: "translate")
+                            .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
                             .background(.thinMaterial, in: Circle())
@@ -2152,9 +2265,8 @@ struct ReaderView: View {
                             }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("reader.aiTranslationLabel".localized)
+                    .accessibilityLabel("reader.translatePage".localized)
                     .accessibilityIdentifier("mreader.reader.aiAction")
-                }
             }
             .frame(minHeight: 44)
             .accessibilityElement(children: .contain)
@@ -2175,8 +2287,73 @@ struct ReaderView: View {
         .accessibilityIdentifier("mreader.reader.progressOverlay")
     }
 
+    private var currentBookmark: ComicBookmark? {
+        comic.bookmarks.first { $0.pageIndex == currentPageIndex }
+    }
+
+    private var chapterEndButton: some View {
+        Button {
+            persistCurrentReaderPosition(reason: "chapterEnd", force: true)
+            if let nextComic, let onOpenNext { onOpenNext(nextComic) } else { dismiss() }
+        } label: {
+            if let nextComic {
+                VStack(spacing: 2) {
+                    Text("reader.nextChapter".localized)
+                    Text(nextComic.title).lineLimit(1).font(.caption)
+                    let isOffline = OfflineDownloadManager.shared.isAvailableOffline(nextComic)
+                    Label(isOffline ? "shelf.offlineOnly".localized : "reader.nextNeedsConnection".localized,
+                          systemImage: isOffline ? "checkmark.circle" : "wifi")
+                        .font(.caption2)
+                }
+            } else {
+                Label("reader.finishedBack".localized, systemImage: "checkmark")
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    private var translationRouteMessage: String {
+        if readerDeviceOnly { return "reader.translationRoute.device".localized }
+        let configuration = AIProviderStore.shared.activeConfiguration()
+        if aiTranslationMode == .vision {
+            return "reader.translationRoute.image".localizedFormat(configuration?.visionModel ?? "reader.translationRoute.unconfigured".localized)
+        }
+        if useAppleLowLatency {
+            let fallback = "reader.translationRoute.appleFallback".localizedFormat(configuration?.textModel ?? "reader.translationRoute.unconfigured".localized)
+            if ocrVisualVerificationEnabled, let configuration {
+                return fallback + "\n" + "reader.translationRoute.appleReview".localizedFormat(configuration.visionModel)
+            }
+            return fallback
+        }
+        if ocrVisualVerificationEnabled, let configuration {
+            return "reader.translationRoute.review".localizedFormat(configuration.visionModel, configuration.textModel)
+        }
+        return "reader.translationRoute.text".localizedFormat(configuration?.textModel ?? "reader.translationRoute.unconfigured".localized)
+    }
+
+    private func requestPageTranslation() {
+        if confirmedTranslationRoute == translationRouteMessage {
+            beginPageTranslation()
+        } else {
+            showTranslationRoute = true
+        }
+    }
+
+    private func beginPageTranslation() {
+        confirmedTranslationRoute = translationRouteMessage
+        if !comic.isAITranslationEnabled || (!comic.isOCREnabled && aiTranslationMode == .ocr) {
+            updateComic {
+                $0.isAITranslationEnabled = true
+                if $0.aiTranslationMode == .ocr { $0.isOCREnabled = true }
+            }
+        }
+        translateRequestID = UUID()
+    }
+
     private var readerTopControlBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 4) {
             Button {
                 HapticManager.shared.play(.light)
                 dismiss()
@@ -2184,7 +2361,8 @@ struct ReaderView: View {
                 Label("nav.back".localized, systemImage: "chevron.backward")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(minWidth: 72, minHeight: 40, alignment: .leading)
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
 
@@ -2194,12 +2372,37 @@ struct ReaderView: View {
                 .font(.system(.headline, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.white)
-                .frame(minWidth: 76, minHeight: 40)
+                .frame(minWidth: 76, minHeight: 44)
                 .accessibilityIdentifier("mreader.reader.progress")
 
             Spacer(minLength: 4)
 
+            Button {
+                if let bookmark = currentBookmark {
+                    removeBookmark(bookmark: bookmark)
+                } else {
+                    addBookmark(promptForNote: false)
+                }
+            } label: {
+                Image(systemName: currentBookmark == nil ? "bookmark" : "bookmark.fill")
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white)
+            .accessibilityLabel(currentBookmark == nil
+                                ? "reader.addBookmark".localizedFormat(currentPageIndex + 1)
+                                : "reader.removeBookmark".localized)
+
             Menu {
+                if let bookmark = currentBookmark {
+                    Button {
+                        editingBookmark = bookmark
+                        bookmarkNoteText = bookmark.note
+                        showBookmarkNoteAlert = true
+                    } label: {
+                        Label("reader.editBookmarkNote".localized, systemImage: "pencil")
+                    }
+                }
                 Button {
                     showOfflineTranslationStart = true
                 } label: {
@@ -2216,7 +2419,7 @@ struct ReaderView: View {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 44, height: 40)
+                    .frame(width: 44, height: 44)
             }
             .accessibilityLabel("offlineTranslation.menu".localized)
             .accessibilityIdentifier("mreader.reader.offlineTranslationMenu")
@@ -2228,7 +2431,7 @@ struct ReaderView: View {
                 Image(systemName: "gearshape")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 44, height: 40)
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("reader.settings".localized)
@@ -2240,6 +2443,56 @@ struct ReaderView: View {
     private var comicSettingsSheet: some View {
         NavigationStack {
             Form {
+                Section(header: Text("reader.mode".localized)) {
+                    Picker("reader.mode".localized, selection: readingModeRaw) {
+                        Label("reader.mode.horizontalPage".localized, systemImage: "book").tag(ReadingMode.horizontalPage.rawValue)
+                        Label("reader.mode.verticalPage".localized, systemImage: "arrow.up.and.down").tag(ReadingMode.verticalPage.rawValue)
+                        Label("reader.mode.continuousScroll".localized, systemImage: "scroll").tag(ReadingMode.continuousScroll.rawValue)
+                        Label("reader.mode.infiniteScroll".localized, systemImage: "infinity").tag(ReadingMode.infiniteScroll.rawValue)
+                        Label("reader.mode.doublePage".localized, systemImage: "book.pages").tag(ReadingMode.doublePage.rawValue)
+                        Label("reader.mode.guidedPanel".localized, systemImage: "rectangle.split.2x2").tag(ReadingMode.guidedPanel.rawValue)
+                    }
+                    .accessibilityIdentifier("mreader.reader.modePicker")
+
+                    Picker("reader.direction".localized, selection: readingDirectionRaw) {
+                        Label("reader.direction.leftToRight".localized, systemImage: "arrow.right").tag(ReadingDirection.leftToRight.rawValue)
+                        Label("reader.direction.rightToLeft".localized, systemImage: "arrow.left").tag(ReadingDirection.rightToLeft.rawValue)
+                    }
+
+                    Picker("reader.animation".localized, selection: pageTurnAnimationRaw) {
+                        Label("reader.animation.none".localized, systemImage: "circle.slash").tag(PageTurnAnimation.none.rawValue)
+                        Label("reader.animation.slide".localized, systemImage: "rectangle.portrait.on.rectangle.portrait").tag(PageTurnAnimation.slide.rawValue)
+                        Label("reader.animation.fade".localized, systemImage: "square.stack.3d.up").tag(PageTurnAnimation.fade.rawValue)
+                        Label("reader.animation.curl".localized, systemImage: "book.pages").tag(PageTurnAnimation.curl.rawValue)
+                    }
+
+                    Picker("reader.fitMode".localized, selection: imageFitModeRaw) {
+                        Label("reader.fitMode.fitScreen".localized, systemImage: "rectangle.inset.filled").tag(ImageFitMode.fitScreen.rawValue)
+                        Label("reader.fitMode.fitWidth".localized, systemImage: "arrow.left.and.right").tag(ImageFitMode.fitWidth.rawValue)
+                        Label("reader.fitMode.fitHeight".localized, systemImage: "arrow.up.and.down").tag(ImageFitMode.fitHeight.rawValue)
+                        Label("reader.fitMode.original".localized, systemImage: "1.magnifyingglass").tag(ImageFitMode.original.rawValue)
+                    }
+
+                    Picker("reader.scrollSpeed".localized, selection: scrollSpeedRaw) {
+                        Label("reader.scrollSpeed.slow".localized, systemImage: "tortoise").tag(ScrollSpeed.slow.rawValue)
+                        Label("reader.scrollSpeed.standard".localized, systemImage: "circle").tag(ScrollSpeed.standard.rawValue)
+                        Label("reader.scrollSpeed.fast".localized, systemImage: "hare").tag(ScrollSpeed.fast.rawValue)
+                    }
+                }
+
+                Section(
+                    header: Text("reader.guidedPanel.settings".localized),
+                    footer: Text("reader.guidedPanel.directionFooter".localized)
+                ) {
+                    Picker("reader.guidedPanel.direction".localized, selection: guidedPanelReadingDirectionRaw) {
+                        Label("reader.direction.leftToRight".localized, systemImage: "arrow.right")
+                            .tag(ReadingDirection.leftToRight.rawValue)
+                        Label("reader.direction.rightToLeft".localized, systemImage: "arrow.left")
+                            .tag(ReadingDirection.rightToLeft.rawValue)
+                    }
+                    .accessibilityIdentifier("mreader.reader.guidedPanelDirectionPicker")
+                }
+
                 Section(header: Text("ocr.aiTranslation.sectionTitle".localized)) {
                     Toggle("ocr.enable".localized, isOn: Binding(
                         get: { comic.isOCREnabled },
@@ -2309,7 +2562,9 @@ struct ReaderView: View {
                         set: { newValue in updateComic { $0.isOfflineTranslationOverlayEnabled = newValue } }
                     ))
 
+                    Toggle("reader.translateOnDevice".localized, isOn: $readerDeviceOnly)
                     Toggle("ocr.appleTranslation".localized, isOn: $useAppleLowLatency)
+                        .disabled(readerDeviceOnly)
                         .disabled(!comic.isAITranslationEnabled || aiTranslationMode != .ocr)
                     Text("ocr.appleTranslationFooter".localized)
                         .font(.footnote)
@@ -2465,8 +2720,7 @@ struct ReaderView: View {
                         ForEach(comic.bookmarks.sorted(by: { $0.pageIndex < $1.pageIndex })) { bookmark in
                             HStack(spacing: 12) {
                                 Button {
-                                    currentPageIndex = bookmark.pageIndex
-                                    showComicSettings = false
+                                    jumpToPageIndex(bookmark.pageIndex, dismissSettings: true)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Label("reader.bookmarkPage".localizedFormat(bookmark.pageIndex + 1), systemImage: "bookmark")
@@ -2503,55 +2757,7 @@ struct ReaderView: View {
                     }
                 }
 
-                Section(header: Text("reader.mode".localized)) {
-                    Picker("reader.mode".localized, selection: readingModeRaw) {
-                        Label("reader.mode.horizontalPage".localized, systemImage: "book").tag(ReadingMode.horizontalPage.rawValue)
-                        Label("reader.mode.verticalPage".localized, systemImage: "arrow.up.and.down").tag(ReadingMode.verticalPage.rawValue)
-                        Label("reader.mode.continuousScroll".localized, systemImage: "scroll").tag(ReadingMode.continuousScroll.rawValue)
-                        Label("reader.mode.infiniteScroll".localized, systemImage: "infinity").tag(ReadingMode.infiniteScroll.rawValue)
-                        Label("reader.mode.doublePage".localized, systemImage: "book.pages").tag(ReadingMode.doublePage.rawValue)
-                        Label("reader.mode.guidedPanel".localized, systemImage: "rectangle.split.2x2").tag(ReadingMode.guidedPanel.rawValue)
-                    }
-                    .accessibilityIdentifier("mreader.reader.modePicker")
 
-                    Picker("reader.direction".localized, selection: readingDirectionRaw) {
-                        Label("reader.direction.leftToRight".localized, systemImage: "arrow.right").tag(ReadingDirection.leftToRight.rawValue)
-                        Label("reader.direction.rightToLeft".localized, systemImage: "arrow.left").tag(ReadingDirection.rightToLeft.rawValue)
-                    }
-
-                    Picker("reader.animation".localized, selection: pageTurnAnimationRaw) {
-                        Label("reader.animation.none".localized, systemImage: "circle.slash").tag(PageTurnAnimation.none.rawValue)
-                        Label("reader.animation.slide".localized, systemImage: "rectangle.portrait.on.rectangle.portrait").tag(PageTurnAnimation.slide.rawValue)
-                        Label("reader.animation.fade".localized, systemImage: "square.stack.3d.up").tag(PageTurnAnimation.fade.rawValue)
-                        Label("reader.animation.curl".localized, systemImage: "book.pages").tag(PageTurnAnimation.curl.rawValue)
-                    }
-
-                    Picker("reader.fitMode".localized, selection: imageFitModeRaw) {
-                        Label("reader.fitMode.fitScreen".localized, systemImage: "rectangle.inset.filled").tag(ImageFitMode.fitScreen.rawValue)
-                        Label("reader.fitMode.fitWidth".localized, systemImage: "arrow.left.and.right").tag(ImageFitMode.fitWidth.rawValue)
-                        Label("reader.fitMode.fitHeight".localized, systemImage: "arrow.up.and.down").tag(ImageFitMode.fitHeight.rawValue)
-                        Label("reader.fitMode.original".localized, systemImage: "1.magnifyingglass").tag(ImageFitMode.original.rawValue)
-                    }
-
-                    Picker("reader.scrollSpeed".localized, selection: scrollSpeedRaw) {
-                        Label("reader.scrollSpeed.slow".localized, systemImage: "tortoise").tag(ScrollSpeed.slow.rawValue)
-                        Label("reader.scrollSpeed.standard".localized, systemImage: "circle").tag(ScrollSpeed.standard.rawValue)
-                        Label("reader.scrollSpeed.fast".localized, systemImage: "hare").tag(ScrollSpeed.fast.rawValue)
-                    }
-                }
-
-                Section(
-                    header: Text("reader.guidedPanel.settings".localized),
-                    footer: Text("reader.guidedPanel.directionFooter".localized)
-                ) {
-                    Picker("reader.guidedPanel.direction".localized, selection: guidedPanelReadingDirectionRaw) {
-                        Label("reader.direction.leftToRight".localized, systemImage: "arrow.right")
-                            .tag(ReadingDirection.leftToRight.rawValue)
-                        Label("reader.direction.rightToLeft".localized, systemImage: "arrow.left")
-                            .tag(ReadingDirection.rightToLeft.rawValue)
-                    }
-                    .accessibilityIdentifier("mreader.reader.guidedPanelDirectionPicker")
-                }
             }
             .navigationTitle(comic.title)
             .navigationBarTitleDisplayMode(.inline)
@@ -2831,7 +3037,7 @@ struct ReaderView: View {
         }
     }
 
-    private func addBookmark() {
+    private func addBookmark(promptForNote: Bool = true) {
         guard !comic.bookmarks.contains(where: { $0.pageIndex == currentPageIndex }) else {
             HapticManager.shared.play(.warning)
             return
@@ -2839,14 +3045,17 @@ struct ReaderView: View {
         HapticManager.shared.play(.medium)
         let bookmark = ComicBookmark(pageIndex: currentPageIndex)
         comic.bookmarks.append(bookmark)
-        editingBookmark = bookmark
-        bookmarkNoteText = ""
-        showBookmarkNoteAlert = true
+        if promptForNote {
+            editingBookmark = bookmark
+            bookmarkNoteText = ""
+            showBookmarkNoteAlert = true
+        }
         onComicUpdate(comic)
     }
 
     private func removeBookmark(bookmark: ComicBookmark) {
         HapticManager.shared.play(.light)
+        comic.removedBookmarks[bookmark.id] = Date()
         comic.bookmarks.removeAll { $0.id == bookmark.id }
         onComicUpdate(comic)
     }
@@ -2854,6 +3063,7 @@ struct ReaderView: View {
     private func updateBookmarkNote(bookmark: ComicBookmark, note: String) {
         guard let index = comic.bookmarks.firstIndex(where: { $0.id == bookmark.id }) else { return }
         HapticManager.shared.play(.light)
+        comic.bookmarks[index].editedAt = Date()
         comic.bookmarks[index].note = note
         onComicUpdate(comic)
     }
@@ -2932,7 +3142,11 @@ struct ReaderView: View {
         lastSavedScrollProgress = clampedProgress
         lastSavedScrollPageProgress = clampedPageProgress
         comic.currentPageIndex = clampedPageIndex
-        comic.furthestPageIndex = max(comic.furthestPageIndex, clampedPageIndex)
+        comic.furthestPageIndex = max(
+            comic.furthestPageIndex,
+            clampedPageIndex,
+            furthestVisiblePageIndex(from: clampedPageIndex)
+        )
         comic.progressUpdatedAt = now
         comic.hasBeenOpened = true
         comic.scrollProgress = clampedProgress
@@ -2946,14 +3160,15 @@ struct ReaderView: View {
 
     private func recordReadingActivity() {
         let now = Date()
-        let pageIndex = min(max(currentPageIndex, 0), max(0, manager.pages.count - 1))
+        guard !manager.pages.isEmpty else { return }
+        let pageIndex = furthestVisiblePageIndex(from: currentPageIndex)
         ReadingActivityStore.shared.record(
             comicID: comic.id,
             previousDate: activityLastRecordedAt,
             now: now,
             previousPageIndex: activityLastPageIndex,
             currentPageIndex: pageIndex,
-            completed: comic.hasBeenOpened && pageIndex >= max(0, manager.pages.count - 1)
+            completed: comic.hasBeenOpened && isOnLastPage
         )
         activityLastRecordedAt = now
         activityLastPageIndex = pageIndex
@@ -3051,7 +3266,7 @@ struct ReaderView: View {
     private func scheduleTranslationPrefetch(around index: Int) {
         translationPrefetchTask?.cancel()
         translationPrefetchTask = nil
-        guard comic.isAutoTranslationEnabled,
+        guard !readerDeviceOnly, comic.isAutoTranslationEnabled,
               comic.isAITranslationEnabled,
               comic.aiTranslationMode == .vision || comic.isOCREnabled,
               let configuration = AIProviderStore.shared.activeConfiguration() else {
@@ -3143,6 +3358,7 @@ struct ReaderView: View {
     private func nextPage() {
         guard currentPageIndex < max(0, manager.pages.count - 1) else {
             HapticManager.shared.play(.warning)
+            showControlsIfNeeded()
             return
         }
         HapticManager.shared.play(.light)
@@ -3170,6 +3386,7 @@ struct ReaderView: View {
             let leftPageIndex = currentPageIndex - currentPageIndex % 2
             guard leftPageIndex + 2 <= max(0, manager.pages.count - 1) else {
                 HapticManager.shared.play(.warning)
+                showControlsIfNeeded()
                 return
             }
             HapticManager.shared.play(.light)
@@ -3192,8 +3409,9 @@ struct ReaderView: View {
     private func showControlsIfNeeded() {
         recordReaderInteraction()
         HapticManager.shared.play(.light)
+        readerControlsDiscovered = true
         if !showControls {
-            withAnimation(.easeInOut(duration: 0.18)) {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                 showControls = true
             }
         }
@@ -3201,7 +3419,7 @@ struct ReaderView: View {
 
     private func hideControls() {
         recordReaderInteraction()
-        withAnimation(.easeInOut(duration: 0.18)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
             showControls = false
         }
     }
@@ -3227,11 +3445,14 @@ struct ReaderView: View {
         HapticManager.shared.play(.medium)
         recordReadingActivity()
         persistCurrentReaderPosition(reason: "twoFingerDismiss", force: true)
-        withAnimation(.easeIn(duration: 0.24)) {
-            dismissGestureProgress = 1
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+        if reduceMotion {
             dismiss()
+        } else {
+            withAnimation(.easeIn(duration: 0.24), completionCriteria: .logicallyComplete) {
+                dismissGestureProgress = 1
+            } completion: {
+                dismiss()
+            }
         }
     }
 
@@ -3241,7 +3462,28 @@ nonisolated enum BurnInProtectionPolicy {
     static let timeout: TimeInterval = 4 * 60 * 60
 }
 
+private struct ReaderKeyboardTurn: Equatable {
+    let id = UUID()
+    let forward: Bool
+}
+
+nonisolated enum PageTurnPolicy {
+    static func leftSideAdvances(vertical: Bool, rtl: Bool) -> Bool {
+        !vertical && rtl
+    }
+
+    static func forwardDelta(_ delta: CGFloat, vertical: Bool, rtl: Bool) -> CGFloat {
+        leftSideAdvances(vertical: vertical, rtl: rtl) ? delta : -delta
+    }
+}
+
 nonisolated enum ReaderProgressPolicy {
+    static func furthestVisiblePageIndex(from pageIndex: Int, pageCount: Int, isDoublePage: Bool) -> Int {
+        let clamped = min(max(pageIndex, 0), max(0, pageCount - 1))
+        guard isDoublePage else { return clamped }
+        return min(clamped - clamped % 2 + 1, max(0, pageCount - 1))
+    }
+
     static func clampedPageIndex(_ pageIndex: Int, loadedPageCount: Int, declaredPageCount: Int) -> Int {
         let pageCount = max(loadedPageCount, declaredPageCount)
         return min(max(pageIndex, 0), max(0, pageCount - 1))
@@ -4279,12 +4521,14 @@ private struct GuidedPanelPageTransitionTarget {
     let image: UIImage
 }
 
-struct GuidedPanelReader: View {
+private struct GuidedPanelReader: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let pages: [ComicPage]
     @Binding var currentPageIndex: Int
     let readingDirection: ReadingDirection
+    let keyboardTurn: ReaderKeyboardTurn?
+    @Binding var atFinalPanel: Bool
     let comic: ComicBook
     let translateRequestID: UUID
     let ocrMagnifyRequestID: UUID
@@ -4424,15 +4668,24 @@ struct GuidedPanelReader: View {
                     .onEnded { value in
                         guard !areControlsVisible, !isPanelTransitioning else { return }
 
+                        let leftAdvances = PageTurnPolicy.leftSideAdvances(vertical: false, rtl: readingDirection == .rightToLeft)
                         if value.location.x < proxy.size.width * 0.35 {
-                            previousPanel()
+                            if leftAdvances { nextPanel() } else { previousPanel() }
                         } else if value.location.x > proxy.size.width * 0.65 {
-                            nextPanel()
+                            if leftAdvances { previousPanel() } else { nextPanel() }
                         }
                     }
             )
         }
+        .onChange(of: keyboardTurn) { _, turn in
+            guard let turn else { return }
+            if turn.forward { nextPanel() } else { previousPanel() }
+        }
+        .onChange(of: showsLastPanel, initial: true) { _, isLast in
+            atFinalPanel = isLast
+        }
         .onDisappear {
+            atFinalPanel = false
             panelMotionTask?.cancel()
             panelMotionTask = nil
             pageBoundaryPreparationTask?.cancel()
@@ -4713,6 +4966,12 @@ struct GuidedPanelReader: View {
         }
     }
 
+    private var showsLastPanel: Bool {
+        !isDetecting && !pages.isEmpty &&
+            currentPageIndex == pages.count - 1 &&
+            panelIndex + 1 >= max(layout?.panels.count ?? 1, 1)
+    }
+
     private func nextPanel() {
         guard !isDetecting, !isPanelTransitioning else { return }
         let count = max(layout?.panels.count ?? 1, 1)
@@ -4722,6 +4981,7 @@ struct GuidedPanelReader: View {
             moveToPage(currentPageIndex + 1, enterAtLastPanel: false)
         } else {
             HapticManager.shared.play(.warning)
+            onShowControls()
         }
     }
 
@@ -5101,7 +5361,7 @@ struct AnimatedPageReader: View {
                         let axisLength = readingMode == .verticalPage ? geo.size.height : geo.size.width
                         let threshold = max(axisLength * 0.2, 72)
                         let rawDelta = readingMode == .verticalPage ? value.translation.height : value.translation.width
-                        let logicalDelta = readingMode == .verticalPage ? rawDelta : (isRTL ? rawDelta : -rawDelta)
+                        let logicalDelta = PageTurnPolicy.forwardDelta(rawDelta, vertical: readingMode == .verticalPage, rtl: isRTL)
                         if logicalDelta > threshold {
                             nextPage()
                         } else if logicalDelta < -threshold {
@@ -5183,10 +5443,7 @@ struct AnimatedPageReader: View {
 
     private func revealedPageIndex(isRTL: Bool) -> Int? {
         guard abs(dragOffset) > 2 else { return nil }
-        if readingMode == .verticalPage {
-            return currentPageIndex + (dragOffset < 0 ? 1 : -1)
-        }
-        let isForwardDrag = isRTL ? dragOffset > 0 : dragOffset < 0
+        let isForwardDrag = PageTurnPolicy.forwardDelta(dragOffset, vertical: readingMode == .verticalPage, rtl: isRTL) > 0
         return currentPageIndex + (isForwardDrag ? 1 : -1)
     }
 
@@ -5241,6 +5498,7 @@ struct AnimatedPageReader: View {
     private func nextPage() {
         guard currentPageIndex < max(0, pages.count - 1) else {
             HapticManager.shared.play(.warning)
+            onShowControls()
             return
         }
         HapticManager.shared.play(.light)
@@ -5307,7 +5565,7 @@ struct DoublePageReader: View {
                     .onEnded { value in
                         guard ReaderGestureGate.allowsDoublePageTurn(zoomedPageIndexes: zoomedPageIndexes) else { return }
                         let threshold = max(geo.size.width * 0.2, 72)
-                        let logicalDelta = isRTL ? value.translation.width : -value.translation.width
+                        let logicalDelta = PageTurnPolicy.forwardDelta(value.translation.width, vertical: false, rtl: isRTL)
                         if logicalDelta > threshold {
                             nextSpread()
                         } else if logicalDelta < -threshold {
@@ -5413,6 +5671,7 @@ struct DoublePageReader: View {
     private func nextSpread() {
         guard leftPageIndex + 2 <= max(0, pages.count - 1) else {
             HapticManager.shared.play(.warning)
+            onShowControls()
             return
         }
         HapticManager.shared.play(.light)
@@ -5845,6 +6104,7 @@ struct LocalImageView: View {
     @State private var cloudFallbackTask: Task<Void, Never>?
     @State private var cloudFallbackGeneration = UUID()
     @AppStorage("translation_use_apple_low_latency") private var useAppleLowLatency = false
+    @AppStorage("translation_reader_device_only") private var readerDeviceOnly = false
     @State private var appleTranslationRequests: [AppleTranslationBlockRequest] = []
     @State private var appleTranslationGeneration = UUID()
     @State private var appleSourceLanguageCode: String? = nil
@@ -5863,7 +6123,7 @@ struct LocalImageView: View {
     }
 
     private var aiTranslationMode: AITranslationMode {
-        AITranslationMode(rawValue: aiTranslationModeRaw) ?? .ocr
+        readerDeviceOnly ? .ocr : (AITranslationMode(rawValue: aiTranslationModeRaw) ?? .ocr)
     }
 
     private var comicTranslationSourceLanguage: TranslationSourceLanguage {
@@ -5875,7 +6135,7 @@ struct LocalImageView: View {
     }
 
     private var canTranslate: Bool {
-        isAITranslationEnabled && (aiTranslationMode == .vision || isOCREnabled)
+        isAITranslationEnabled && (readerDeviceOnly || aiTranslationMode == .vision || isOCREnabled)
     }
 
     private var imageLoadTaskID: String {
@@ -5952,22 +6212,34 @@ struct LocalImageView: View {
 
     @ViewBuilder
     private var translationErrorOverlay: some View {
-        if let translationErrorMessage {
-            Text(translationErrorMessage)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.62), in: Capsule())
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
+        if let message = translationErrorMessage {
+            VStack(spacing: 6) {
+                Text(message)
+                    .multilineTextAlignment(.center)
+                HStack {
+                    Button("nav.retry".localized) { startTranslation(force: true) }
+                        .frame(minHeight: 44)
+                    Button("reader.showOriginal".localized) {
+                        cancelLiveTranslationForPage()
+                        translationErrorMessage = nil
+                        textBlocks.removeAll()
+                    }
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(10)
+            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
         }
     }
 
     @ViewBuilder
     private var appleTranslationBridgeBackground: some View {
-        if useAppleLowLatency,
+        if (useAppleLowLatency || readerDeviceOnly),
            aiTranslationMode == .ocr,
            !appleTranslationRequests.isEmpty,
            let sourceCode = appleSourceLanguageCode {
@@ -6076,6 +6348,11 @@ struct LocalImageView: View {
             .onChange(of: translationSourceLanguageRaw) { _, _ in
                 handleSourceLanguageChange()
             }
+            .onChange(of: readerDeviceOnly) { _, _ in
+                cancelLiveTranslationForPage()
+                translationErrorMessage = nil
+                if !isOfflineTranslationDisplayed { textBlocks.removeAll() }
+            }
             .onChange(of: aiTranslationModeRaw) { _, _ in
                 handleTranslationModeChange()
             }
@@ -6129,7 +6406,7 @@ struct LocalImageView: View {
             targetLanguage: targetLanguage,
             segmentationRevision: AITranslationPageRequest.ocrGeometryRevision,
             ocrRecognitionMode: OCRRecognitionMode(rawValue: ocrRecognitionModeRaw) ?? .adaptive,
-            usesVisualOCRVerification: ocrVisualVerificationEnabled,
+            usesVisualOCRVerification: !readerDeviceOnly && ocrVisualVerificationEnabled,
             isRightToLeft: isRightToLeftReading,
             minimumTextHeight: ocrMinimumTextHeight,
             safeAreaInset: ocrSafeAreaInset
@@ -7393,7 +7670,8 @@ struct LocalImageView: View {
     private var longPressTranslationGesture: some Gesture {
         LongPressGesture(minimumDuration: 0.55, maximumDistance: 18)
             .onEnded { _ in
-                guard isLongPressTranslationEnabled, canTranslate, !ReaderGestureGate.isZoomed(scale: scale) else { return }
+                guard isLongPressTranslationEnabled, canTranslate, readerDeviceOnly,
+                      !ReaderGestureGate.isZoomed(scale: scale) else { return }
                 pendingSingleTapWorkItem?.cancel()
                 pendingSingleTapWorkItem = nil
                 HapticManager.shared.play(.medium)
@@ -7633,7 +7911,7 @@ struct LocalImageView: View {
         translationTask = Task {
             do {
                 // 翻译执行路径只由模式 / 低延迟策略决定，调试开关不得参与选择（审查 #5）。
-                if useAppleLowLatency, aiTranslationMode == .ocr {
+                if (useAppleLowLatency || readerDeviceOnly), aiTranslationMode == .ocr {
                     try await startAppleLowLatencyTranslation(image: image, pageURL: pageURL, generation: generation)
                 } else {
                     let request = try makeTranslationPageRequest(image: image)
@@ -7643,7 +7921,7 @@ struct LocalImageView: View {
                         guard self.translationGeneration == generation, self.url == pageURL else { return }
                         self.textBlocks = result.blocks
                         if !result.isComplete {
-                            self.translationErrorMessage = "部分内容翻译失败，请重试（缺失 \(result.missingBlockIDs.count) 项，失败 \(result.failedSliceCount) 个切片）"
+                            self.translationErrorMessage = "reader.translationPartial".localized
                         }
                     }
                 }
@@ -7713,12 +7991,14 @@ struct LocalImageView: View {
                 targetLanguage: targetCode,
                 segmentationRevision: AITranslationPageRequest.ocrGeometryRevision,
                 ocrRecognitionMode: OCRRecognitionMode(rawValue: ocrRecognitionModeRaw) ?? .adaptive,
-                usesVisualOCRVerification: ocrVisualVerificationEnabled,
+                usesVisualOCRVerification: !readerDeviceOnly && ocrVisualVerificationEnabled,
                 isRightToLeft: isRightToLeftReading,
                 minimumTextHeight: ocrMinimumTextHeight,
                 safeAreaInset: ocrSafeAreaInset
             )
-            if let cached = await AppleTranslationPageCache.shared.cachedBlocks(key: cacheKey) {
+            if let cached = await AppleTranslationPageCache.shared.cachedBlocks(key: cacheKey),
+               !cached.isEmpty,
+               cached.allSatisfy({ $0.translation?.isEmpty == false }) {
                 await MainActor.run {
                     guard self.translationGeneration == generation, self.url == pageURL else { return }
                     self.textBlocks = cached
@@ -7790,6 +8070,10 @@ struct LocalImageView: View {
         targetLanguage targetCode: String
     ) {
         guard !missingIDs.isEmpty else { return }
+        if readerDeviceOnly {
+            translationErrorMessage = "reader.translationDeviceUnavailable".localized
+            return
+        }
         cloudFallbackTask?.cancel()
         let fallbackGeneration = UUID()
         cloudFallbackGeneration = fallbackGeneration
@@ -7805,7 +8089,10 @@ struct LocalImageView: View {
                 ($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             guard !missingBlocks.isEmpty,
-                  let activeConfiguration = AIProviderStore.shared.activeConfiguration() else { return }
+                  let activeConfiguration = AIProviderStore.shared.activeConfiguration() else {
+                if !missingBlocks.isEmpty { translationErrorMessage = "reader.translationRoute.unconfigured".localized }
+                return
+            }
             let requestTarget = TranslationTargetLanguage.migrateLegacyValue(self.targetLanguage)
             let contextScopeID = TranslationContextBuilder.scopeID(comicID: self.comicID, target: requestTarget)
             let inheritedContext = await TranslationContextRegistry.shared.context(
@@ -7835,7 +8122,7 @@ struct LocalImageView: View {
                 try Task.checkCancellation()
                 guard self.cloudFallbackGeneration == fallbackGeneration else { return }
                 await MainActor.run {
-                    guard self.cloudFallbackGeneration == fallbackGeneration,
+                    guard !self.readerDeviceOnly, self.cloudFallbackGeneration == fallbackGeneration,
                           (self.translationGeneration == generation || self.appleTranslationGeneration == generation),
                           self.url == pageURL,
                           self.targetLanguage == targetCode else { return }
@@ -7853,6 +8140,9 @@ struct LocalImageView: View {
                     blocks: self.textBlocks
                 )
             } catch {
+                if !Task.isCancelled, self.cloudFallbackGeneration == fallbackGeneration {
+                    self.translationErrorMessage = "reader.translationPartial".localized
+                }
                 MReaderLog.aiTranslation.notice("Apple translation cloud fallback failed reason=\(MReaderLog.describe(error), privacy: .public)")
             }
         }
@@ -7875,7 +8165,7 @@ struct LocalImageView: View {
             minimumTextHeight: ocrMinimumTextHeight,
             ocrRecognitionMode: OCRRecognitionMode(rawValue: ocrRecognitionModeRaw) ?? .adaptive,
             safeAreaInset: ocrSafeAreaInset,
-            usesVisualOCRVerification: ocrVisualVerificationEnabled,
+            usesVisualOCRVerification: !readerDeviceOnly && ocrVisualVerificationEnabled,
             viewportAspect: visionViewportAspect
                 ?? max(viewportSize.height / max(viewportSize.width, 1), 1.25),
             sourceLanguagePreference: comicTranslationSourceLanguage,
@@ -7903,7 +8193,7 @@ struct LocalImageView: View {
     }
 
     private func recognizedPipelineResult(for image: UIImage) async throws -> OCRPipelineResult {
-        let activeConfiguration = AIProviderStore.shared.activeConfiguration()
+        let activeConfiguration = readerDeviceOnly ? nil : AIProviderStore.shared.activeConfiguration()
         let modelIdentity = "text=\(activeConfiguration?.textModel ?? "none")|text-protocol=\(activeConfiguration?.textModelDescriptor.apiProtocol.rawValue ?? "none")|vision=\(activeConfiguration?.visionModel ?? "none")|vision-protocol=\(activeConfiguration?.visionModelDescriptor.apiProtocol.rawValue ?? "none")"
         let key = "\(url.absoluteString)#ocr-revision=\(JapaneseVerticalOCRService.revision)#geometry=\(AITranslationPageRequest.ocrGeometryRevision)#rtl=\(isRightToLeftReading)#min=\(ocrMinimumTextHeight)#localMode=\(ocrRecognitionModeRaw)#visual=\(ocrVisualVerificationEnabled)#source=\(translationSourceLanguageRaw)#model=\(modelIdentity)"
         if recognizedPipelineCacheKey == key, let recognizedPipelineCache {

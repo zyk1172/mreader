@@ -6,50 +6,41 @@ import Testing
 @MainActor
 struct LaunchExperienceTests {
     @Test func firstFrameStartsWithVisibleOverlay() {
-        let state = AppLaunchState(minimumDisplayDurationNanoseconds: 1)
+        let state = AppLaunchState()
 
         #expect(state.phase == .launching)
-        #expect(state.isVisible)
+        #expect(state.phase.showsOverlay)
+        #expect(state.phase.overlayOpacity == 1)
     }
 
-    @Test func immediateStartupStillHonorsMinimumDisplayDuration() async {
-        let minimumDuration: UInt64 = 80_000_000
-        let state = AppLaunchState(
-            minimumDisplayDurationNanoseconds: minimumDuration
-        )
-        let start = DispatchTime.now().uptimeNanoseconds
-
-        await state.start {}
-
-        let elapsed = DispatchTime.now().uptimeNanoseconds - start
-        #expect(elapsed >= minimumDuration - 10_000_000)
-        #expect(state.phase == .ready)
-        #expect(!state.isVisible)
-    }
-
-    @Test func slowStartupKeepsOverlayVisiblePastMinimumDuration() async {
-        let state = AppLaunchState(minimumDisplayDurationNanoseconds: 20_000_000)
-        let startTask = Task { @MainActor in
-            await state.start {
-                try? await Task.sleep(nanoseconds: 120_000_000)
-            }
+    @Test func preparationKeepsTheOverlayVisibleUntilTheShelfIsReady() async {
+        let state = AppLaunchState()
+        await state.start(animation: nil) {
+            await Task.yield()
+            #expect(state.phase == .launching)
+            #expect(state.phase.showsOverlay)
         }
 
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        #expect(state.isVisible)
-
-        await startTask.value
         #expect(state.phase == .ready)
-        #expect(!state.isVisible)
+        #expect(!state.phase.showsOverlay)
     }
 
-    @Test func startupCompletionRemovesOverlayFromState() async {
-        let state = AppLaunchState(minimumDisplayDurationNanoseconds: 1)
+    @Test func cancelledPreparationCanBeReplacedWithoutReplayingTheReveal() async {
+        let state = AppLaunchState()
+        await Task { @MainActor in
+            await state.start(animation: nil) {
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }.value
+        #expect(state.phase == .launching)
 
-        await state.start {}
-
+        await state.start(animation: nil) {}
         #expect(state.phase == .ready)
-        #expect(!state.isVisible)
+
+        await state.start(animation: nil) {
+            Issue.record("A ready scene should not prepare the launch cover again")
+        }
+        #expect(state.phase == .ready)
     }
 
     @Test func staticAndSwiftUILaunchStagesShareVisualContract() {
@@ -59,12 +50,14 @@ struct LaunchExperienceTests {
         #expect(LaunchExperienceMetrics.artworkPointSize == 108)
         #expect(LaunchExperienceMetrics.brandBottomPadding == 28)
         #expect(LaunchExperienceMetrics.labelSpacing == 5)
-        #expect(LaunchExperienceMetrics.fadeDuration == 0.20)
     }
 
-    @Test func launchCopyIsFixedChineseAcrossLaunchStages() {
-        #expect(LaunchExperienceCopy.brandLine == "MReader · 读懂每一页")
-        #expect(LaunchExperienceCopy.capabilitiesLine == "本地书架 · AI 翻译 · 沉浸阅读")
+    @Test func launchCopyMatchesTheStoryboardResources() {
+        let table = "LaunchScreen"
+        #expect(LaunchExperienceCopy.brandLine == Bundle.main.localizedString(forKey: "mainLabel.text", value: nil, table: table))
+        #expect(LaunchExperienceCopy.capabilitiesLine == Bundle.main.localizedString(forKey: "capabilitiesLabel.text", value: nil, table: table))
+        #expect(LaunchExperienceCopy.brandLine.hasPrefix("MReader"))
+        #expect(LaunchExperienceCopy.capabilitiesLine.contains("AI"))
     }
 
     @Test(arguments: [

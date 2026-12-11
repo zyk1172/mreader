@@ -235,6 +235,7 @@ final class ComicLibraryStore: ObservableObject {
     @Published private(set) var mediaSyncErrors: [MediaSourceType: String] = [:]
     @Published private(set) var libraryLoadIssues: [String] = []
     @Published private(set) var isLoaded = false
+    @Published private(set) var unsupportedLocalArchiveCount = 0
 
     private let libraryURL: URL
     private let seriesURL: URL
@@ -345,6 +346,8 @@ final class ComicLibraryStore: ObservableObject {
             merged.pageTurnAnimationRaw = existing.pageTurnAnimationRaw
             merged.imageFitModeRaw = existing.imageFitModeRaw
             merged.scrollSpeedRaw = existing.scrollSpeedRaw
+            merged.progressResetAt = existing.progressResetAt
+            merged.removedBookmarks = existing.removedBookmarks
             merged.bookmarks = existing.bookmarks
             merged.libraryRelativePath = existing.libraryRelativePath ?? comic.libraryRelativePath
             // 本地系列归属优先，避免扫描或远端同步把用户手动移动结果覆盖掉。
@@ -374,33 +377,43 @@ final class ComicLibraryStore: ObservableObject {
         add(comic)
     }
 
-    func delete(id: UUID) {
-        if let comic = comics.first(where: { $0.id == id }) {
-            if OfflineTranslationCoordinator.shared.job?.comicID == comic.id {
-                OfflineTranslationCoordinator.shared.cancel()
-            }
-            Task {
-                try? await OfflineTranslationStorageManager.shared.deleteComicTranslations(comicID: comic.id)
-            }
-            OfflineDownloadManager.shared.remove(comic)
-            Task { await OCRRuntimeService.remove(comicID: comic.id) }
-            if comic.sourceType == .local {
-                ComicManager.deleteLibraryPath(comic.libraryPath)
-            } else if comic.sourceType == .komga {
-                Task {
-                    await deleteKomgaComic(comic)
-                }
-                return
-            }
+    func delete(id: UUID) async throws {
+        guard let comic = comics.first(where: { $0.id == id }) else { return }
+        switch comic.sourceType {
+        case .local:
+            try ComicManager.deleteLibraryPath(comic.libraryPath)
+        case .komga:
+            do { try await KomgaProvider.deleteBook(comic) }
+            catch MediaSourceError.notFound { /* Already absent from this server. */ }
+            await removeLocalKomgaState(for: comic)
+        case .opds:
+            break
         }
+        await cleanRemovedComic(comic)
         comics.removeAll { $0.id == id }
         save()
+    }
+
+    private func cleanRemovedComic(_ comic: ComicBook) async {
+        if OfflineTranslationCoordinator.shared.job?.comicID == comic.id {
+            OfflineTranslationCoordinator.shared.cancel()
+        }
+        OfflineDownloadManager.shared.remove(comic)
+        await OCRRuntimeService.remove(comicID: comic.id)
+        try? await OfflineTranslationStorageManager.shared.deleteComicTranslations(comicID: comic.id)
     }
 
     func update(_ comic: ComicBook) {
         guard let index = comics.firstIndex(where: { $0.id == comic.id }) else { return }
         let existing = comics[index]
         var merged = comic
+        let metadata = ICloudMetadataMergePolicy.mergeComic(
+            local: SyncedComicMetadata(comic: comic, identity: comic.id.uuidString),
+            remote: SyncedComicMetadata(comic: existing, identity: existing.id.uuidString)
+        )
+        merged.progressResetAt = metadata.progressResetAt
+        merged.removedBookmarks = metadata.removedBookmarks
+        merged.bookmarks = metadata.bookmarks
         let progressResolution = ReadingProgressMergePolicy.resolve(
             existing: existing,
             incoming: comic,
@@ -451,31 +464,28 @@ final class ComicLibraryStore: ObservableObject {
             guard let identity = ComicSyncIdentity.v2Value(for: comics[index], sourcesByID: sourcesByID),
                   let remote = incoming[identity] else { continue }
 
-            if remote.progressUpdatedAt > comics[index].progressUpdatedAt {
-                comics[index].currentPageIndex = min(max(remote.currentPageIndex, 0), max(0, comics[index].totalPages - 1))
-                comics[index].furthestPageIndex = min(
-                    max(remote.furthestPageIndex, comics[index].currentPageIndex),
-                    max(0, comics[index].totalPages - 1)
-                )
-                comics[index].progressUpdatedAt = remote.progressUpdatedAt
-                comics[index].lastReadAt = max(comics[index].lastReadAt, remote.lastReadAt)
-                comics[index].hasBeenOpened = comics[index].hasBeenOpened || remote.hasBeenOpened
-                comics[index].scrollProgress = remote.scrollProgress
-                comics[index].scrollPageProgress = remote.scrollPageProgress
-                changed = true
-            }
-
-            if remote.metadataUpdatedAt > comics[index].metadataUpdatedAt {
-                comics[index].metadataUpdatedAt = remote.metadataUpdatedAt
-                comics[index].readingDirectionRaw = remote.readingDirectionRaw
-                comics[index].guidedPanelReadingDirectionRaw = remote.guidedPanelReadingDirectionRaw
-                comics[index].readingModeRaw = remote.readingModeRaw
-                comics[index].pageTurnAnimationRaw = remote.pageTurnAnimationRaw
-                comics[index].imageFitModeRaw = remote.imageFitModeRaw
-                comics[index].scrollSpeedRaw = remote.scrollSpeedRaw
-                comics[index].bookmarks = remote.bookmarks
-                changed = true
-            }
+            let previous = comics[index]
+            let local = SyncedComicMetadata(comic: previous, identity: identity)
+            let merged = ICloudMetadataMergePolicy.mergeComic(local: local, remote: remote)
+            let lastPage = max(0, previous.totalPages - 1)
+            comics[index].currentPageIndex = min(max(0, merged.currentPageIndex), lastPage)
+            comics[index].furthestPageIndex = min(max(0, merged.furthestPageIndex), lastPage)
+            comics[index].progressUpdatedAt = merged.progressUpdatedAt
+            comics[index].progressResetAt = merged.progressResetAt
+            comics[index].lastReadAt = merged.lastReadAt
+            comics[index].hasBeenOpened = merged.hasBeenOpened
+            comics[index].scrollProgress = merged.scrollProgress
+            comics[index].scrollPageProgress = merged.scrollPageProgress
+            comics[index].metadataUpdatedAt = merged.metadataUpdatedAt
+            comics[index].readingDirectionRaw = merged.readingDirectionRaw
+            comics[index].guidedPanelReadingDirectionRaw = merged.guidedPanelReadingDirectionRaw
+            comics[index].readingModeRaw = merged.readingModeRaw
+            comics[index].pageTurnAnimationRaw = merged.pageTurnAnimationRaw
+            comics[index].imageFitModeRaw = merged.imageFitModeRaw
+            comics[index].scrollSpeedRaw = merged.scrollSpeedRaw
+            comics[index].bookmarks = merged.bookmarks
+            comics[index].removedBookmarks = merged.removedBookmarks
+            if comics[index] != previous { changed = true }
         }
         if changed { sortAndSave() }
     }
@@ -823,6 +833,9 @@ final class ComicLibraryStore: ObservableObject {
     }
 
     private func applyScan(_ scanned: ComicManager.LibraryScanResult) {
+        if unsupportedLocalArchiveCount != scanned.unsupportedArchives {
+            unsupportedLocalArchiveCount = scanned.unsupportedArchives
+        }
         let scannedComicPaths = Set((scanned.comics + scanned.series.flatMap(\.comics)).map(\.libraryPath))
         let scannedSeriesPaths = Set(scanned.series.map(\.libraryPath))
         var changed = false
@@ -925,10 +938,11 @@ final class ComicLibraryStore: ObservableObject {
         save()
     }
 
-    func deleteSeries(id: UUID) {
-        if let item = series.first(where: { $0.id == id }) {
-            ComicManager.deleteLibraryPath(item.libraryPath)
-        }
+    func deleteSeries(id: UUID) async throws {
+        guard let item = series.first(where: { $0.id == id }) else { return }
+        if let path = item.libraryPath { try ComicManager.deleteLibraryPath(path) }
+        let members = comics.filter { $0.seriesID == id }
+        for comic in members { await cleanRemovedComic(comic) }
         comics.removeAll { $0.seriesID == id }
         series.removeAll { $0.id == id }
         save()
@@ -1245,8 +1259,10 @@ final class ComicLibraryStore: ObservableObject {
                 merged.scrollProgress = existing.scrollProgress
                 merged.scrollPageProgress = existing.scrollPageProgress
             }
-            merged.hasBeenOpened = existing.hasBeenOpened || comic.hasBeenOpened || merged.furthestPageIndex > 0
-            merged.lastReadAt = max(existing.lastReadAt, comic.lastReadAt)
+            let reset = existing.progressResetAt ?? .distantPast
+            let takesRemoteHistory = comic.progressUpdatedAt > reset
+            merged.hasBeenOpened = existing.hasBeenOpened || (takesRemoteHistory && comic.hasBeenOpened) || merged.furthestPageIndex > 0
+            merged.lastReadAt = takesRemoteHistory ? max(existing.lastReadAt, comic.lastReadAt) : existing.lastReadAt
             merged.isLocked = existing.isLocked
             merged.isOCREnabled = existing.isOCREnabled
             merged.isAITranslationEnabled = existing.isAITranslationEnabled
@@ -1265,6 +1281,8 @@ final class ComicLibraryStore: ObservableObject {
             merged.pageTurnAnimationRaw = existing.pageTurnAnimationRaw
             merged.imageFitModeRaw = existing.imageFitModeRaw
             merged.scrollSpeedRaw = existing.scrollSpeedRaw
+            merged.progressResetAt = existing.progressResetAt
+            merged.removedBookmarks = existing.removedBookmarks
             merged.bookmarks = existing.bookmarks
             merged.seriesID = existing.seriesID
             let didChange = Self.shouldPublishRemoteComicUpdate(
@@ -1284,22 +1302,6 @@ final class ComicLibraryStore: ObservableObject {
         }
         comics.append(comic)
         return true
-    }
-
-    private func deleteKomgaComic(_ comic: ComicBook) async {
-        do {
-            try await KomgaProvider.deleteBook(comic)
-            await removeLocalKomgaState(for: comic)
-            HapticManager.shared.play(.success)
-        } catch MediaSourceError.notFound {
-            await removeLocalKomgaState(for: comic)
-            HapticManager.shared.play(.success)
-        } catch {
-            MReaderLog.reader.error(
-                "Komga delete failed comic=\(comic.id.uuidString, privacy: .public) reason=\(MReaderLog.describe(error), privacy: .public)"
-            )
-            HapticManager.shared.play(.error)
-        }
     }
 
     private func scheduleKomgaProgressSync(for comic: ComicBook) {

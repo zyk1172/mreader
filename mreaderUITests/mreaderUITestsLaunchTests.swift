@@ -22,13 +22,14 @@ final class mreaderUITestsLaunchTests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
 
-        // Insert steps here to perform after app launch but before taking a screenshot,
-        // such as logging into a test account or navigating somewhere in the app
-        // XCUIAutomation Documentation
-        // https://developer.apple.com/documentation/xcuiautomation
+        let shelf = app.descendants(matching: .any)["mreader.shelf.root"].firstMatch
+        let launchOverlay = app.descendants(matching: .any)["mreader.launch.overlay"].firstMatch
+        XCTAssertTrue(shelf.waitForExistence(timeout: 12))
+        XCTAssertTrue(launchOverlay.waitForNonExistence(timeout: 2))
+        XCTAssertTrue(app.tabBars.firstMatch.isHittable)
 
         let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = "Launch Screen"
+        attachment.name = "Shelf after launch reveal"
         attachment.lifetime = .keepAlways
         add(attachment)
     }

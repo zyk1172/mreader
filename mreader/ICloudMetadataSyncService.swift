@@ -17,6 +17,8 @@ nonisolated struct SyncedComicMetadata: Codable, Sendable {
     let pageTurnAnimationRaw: String
     let imageFitModeRaw: String
     let scrollSpeedRaw: String
+    let progressResetAt: Date?
+    let removedBookmarks: [UUID: Date]
     let bookmarks: [ComicBookmark]
 
     init(
@@ -35,6 +37,8 @@ nonisolated struct SyncedComicMetadata: Codable, Sendable {
         pageTurnAnimationRaw: String = "slide",
         imageFitModeRaw: String = "fitScreen",
         scrollSpeedRaw: String = "standard",
+        progressResetAt: Date? = nil,
+        removedBookmarks: [UUID: Date] = [:],
         bookmarks: [ComicBookmark] = []
     ) {
         self.identity = identity
@@ -52,6 +56,8 @@ nonisolated struct SyncedComicMetadata: Codable, Sendable {
         self.pageTurnAnimationRaw = pageTurnAnimationRaw
         self.imageFitModeRaw = imageFitModeRaw
         self.scrollSpeedRaw = scrollSpeedRaw
+        self.progressResetAt = progressResetAt
+        self.removedBookmarks = removedBookmarks
         self.bookmarks = bookmarks
     }
 
@@ -74,7 +80,32 @@ nonisolated struct SyncedComicMetadata: Codable, Sendable {
         pageTurnAnimationRaw = try container.decodeIfPresent(String.self, forKey: .pageTurnAnimationRaw) ?? "slide"
         imageFitModeRaw = try container.decodeIfPresent(String.self, forKey: .imageFitModeRaw) ?? "fitScreen"
         scrollSpeedRaw = try container.decodeIfPresent(String.self, forKey: .scrollSpeedRaw) ?? "standard"
+        progressResetAt = try container.decodeIfPresent(Date.self, forKey: .progressResetAt)
+        removedBookmarks = try container.decodeIfPresent([UUID: Date].self, forKey: .removedBookmarks) ?? [:]
         bookmarks = try container.decodeIfPresent([ComicBookmark].self, forKey: .bookmarks) ?? []
+    }
+
+    init(comic: ComicBook, identity: String) {
+        self.init(
+            identity: identity,
+            currentPageIndex: comic.currentPageIndex,
+            furthestPageIndex: comic.furthestPageIndex,
+            progressUpdatedAt: comic.progressUpdatedAt,
+            lastReadAt: comic.lastReadAt,
+            hasBeenOpened: comic.hasBeenOpened,
+            scrollProgress: comic.scrollProgress,
+            scrollPageProgress: comic.scrollPageProgress,
+            metadataUpdatedAt: comic.metadataUpdatedAt,
+            readingDirectionRaw: comic.readingDirectionRaw,
+            guidedPanelReadingDirectionRaw: comic.guidedPanelReadingDirectionRaw,
+            readingModeRaw: comic.readingModeRaw,
+            pageTurnAnimationRaw: comic.pageTurnAnimationRaw,
+            imageFitModeRaw: comic.imageFitModeRaw,
+            scrollSpeedRaw: comic.scrollSpeedRaw,
+            progressResetAt: comic.progressResetAt,
+            removedBookmarks: comic.removedBookmarks,
+            bookmarks: comic.bookmarks
+        )
     }
 
     func replacingIdentity(_ newIdentity: String, metadataUpdatedAt: Date? = nil) -> SyncedComicMetadata {
@@ -94,6 +125,8 @@ nonisolated struct SyncedComicMetadata: Codable, Sendable {
             pageTurnAnimationRaw: pageTurnAnimationRaw,
             imageFitModeRaw: imageFitModeRaw,
             scrollSpeedRaw: scrollSpeedRaw,
+            progressResetAt: progressResetAt,
+            removedBookmarks: removedBookmarks,
             bookmarks: bookmarks
         )
     }
@@ -430,16 +463,30 @@ nonisolated enum ICloudMetadataMergePolicy {
         )
     }
 
-    private static func mergeComic(local: SyncedComicMetadata, remote: SyncedComicMetadata) -> SyncedComicMetadata {
+    static func mergeComic(local: SyncedComicMetadata, remote: SyncedComicMetadata) -> SyncedComicMetadata {
+        let resetAt = [local.progressResetAt, remote.progressResetAt].compactMap { $0 }.max()
+        let localValid = local.progressUpdatedAt >= (resetAt ?? .distantPast)
+        let remoteValid = remote.progressUpdatedAt >= (resetAt ?? .distantPast)
         let usesLocalProgress = local.progressUpdatedAt >= remote.progressUpdatedAt
+        let deletions = local.removedBookmarks.merging(remote.removedBookmarks, uniquingKeysWith: max)
+        var marks: [UUID: ComicBookmark] = [:]
+        for mark in local.bookmarks + remote.bookmarks {
+            if let deleted = deletions[mark.id], deleted >= (mark.editedAt ?? .distantPast) { continue }
+            if let old = marks[mark.id] {
+                let oldDate = old.editedAt ?? .distantPast
+                let newDate = mark.editedAt ?? .distantPast
+                if oldDate > newDate || (oldDate == newDate && old.note >= mark.note) { continue }
+            }
+            marks[mark.id] = mark
+        }
         let usesLocalMetadata = local.metadataUpdatedAt >= remote.metadataUpdatedAt
         return SyncedComicMetadata(
             identity: local.identity,
             currentPageIndex: usesLocalProgress ? local.currentPageIndex : remote.currentPageIndex,
-            furthestPageIndex: max(local.furthestPageIndex, remote.furthestPageIndex),
+            furthestPageIndex: max(localValid ? local.furthestPageIndex : 0, remoteValid ? remote.furthestPageIndex : 0),
             progressUpdatedAt: max(local.progressUpdatedAt, remote.progressUpdatedAt),
-            lastReadAt: max(local.lastReadAt, remote.lastReadAt),
-            hasBeenOpened: local.hasBeenOpened || remote.hasBeenOpened,
+            lastReadAt: max(localValid ? local.lastReadAt : .distantPast, remoteValid ? remote.lastReadAt : .distantPast),
+            hasBeenOpened: (localValid && local.hasBeenOpened) || (remoteValid && remote.hasBeenOpened),
             scrollProgress: usesLocalProgress ? local.scrollProgress : remote.scrollProgress,
             scrollPageProgress: usesLocalProgress ? local.scrollPageProgress : remote.scrollPageProgress,
             metadataUpdatedAt: max(local.metadataUpdatedAt, remote.metadataUpdatedAt),
@@ -451,7 +498,9 @@ nonisolated enum ICloudMetadataMergePolicy {
             pageTurnAnimationRaw: usesLocalMetadata ? local.pageTurnAnimationRaw : remote.pageTurnAnimationRaw,
             imageFitModeRaw: usesLocalMetadata ? local.imageFitModeRaw : remote.imageFitModeRaw,
             scrollSpeedRaw: usesLocalMetadata ? local.scrollSpeedRaw : remote.scrollSpeedRaw,
-            bookmarks: usesLocalMetadata ? local.bookmarks : remote.bookmarks
+            progressResetAt: resetAt,
+            removedBookmarks: deletions,
+            bookmarks: marks.values.sorted { ($0.pageIndex, $0.id.uuidString) < ($1.pageIndex, $1.id.uuidString) }
         )
     }
 
@@ -507,6 +556,8 @@ final class ICloudMetadataSyncService: ObservableObject {
     static let enabledKey = "mreader.icloudMetadataSyncEnabled"
 
     @Published private(set) var isSyncing = false
+    @Published private(set) var lastWriteAt: Date?
+    @Published private(set) var lastRemoteUpdateAt: Date?
     @Published private(set) var lastSyncAt: Date?
     @Published private(set) var lastError: String?
     @Published private(set) var usesICloudDrive = false
@@ -539,6 +590,7 @@ final class ICloudMetadataSyncService: ObservableObject {
                    let payload = await sidecar.read(),
                    payload.updatedAt > (lastSyncAt ?? .distantPast) {
                     lastSyncAt = payload.updatedAt
+                    if payload.deviceID != deviceID { lastRemoteUpdateAt = payload.updatedAt }
                     onExternalChange(payload)
                 }
                 try? await Task.sleep(for: .seconds(30))
@@ -559,6 +611,7 @@ final class ICloudMetadataSyncService: ObservableObject {
         guard UserDefaults.standard.bool(forKey: Self.enabledKey) else { return nil }
         let payload = await sidecar.read()
         lastSyncAt = payload?.updatedAt
+        if let payload, payload.deviceID != deviceID { lastRemoteUpdateAt = payload.updatedAt }
         usesICloudDrive = await sidecar.isUbiquitousRoot()
         return payload
     }
@@ -588,6 +641,7 @@ final class ICloudMetadataSyncService: ObservableObject {
                 }
                 let merged = ICloudMetadataMergePolicy.merge(local: local, remote: remote)
                 try await sidecar.write(merged)
+                lastWriteAt = merged.updatedAt
                 lastSyncAt = merged.updatedAt
                 usesICloudDrive = await sidecar.isUbiquitousRoot()
             } catch {
@@ -608,24 +662,7 @@ final class ICloudMetadataSyncService: ObservableObject {
             guard let identity = ComicSyncIdentity.v2Value(for: comic, sourcesByID: sourcesByID) else {
                 return nil
             }
-            return SyncedComicMetadata(
-                identity: identity,
-                currentPageIndex: comic.currentPageIndex,
-                furthestPageIndex: comic.furthestPageIndex,
-                progressUpdatedAt: comic.progressUpdatedAt,
-                lastReadAt: comic.lastReadAt,
-                hasBeenOpened: comic.hasBeenOpened,
-                scrollProgress: comic.scrollProgress,
-                scrollPageProgress: comic.scrollPageProgress,
-                metadataUpdatedAt: comic.metadataUpdatedAt,
-                readingDirectionRaw: comic.readingDirectionRaw,
-                guidedPanelReadingDirectionRaw: comic.guidedPanelReadingDirectionRaw,
-                readingModeRaw: comic.readingModeRaw,
-                pageTurnAnimationRaw: comic.pageTurnAnimationRaw,
-                imageFitModeRaw: comic.imageFitModeRaw,
-                scrollSpeedRaw: comic.scrollSpeedRaw,
-                bookmarks: Array(comic.bookmarks.suffix(50))
-            )
+            return SyncedComicMetadata(comic: comic, identity: identity)
         }
         let identitiesByID: [UUID: String] = Dictionary(uniqueKeysWithValues: comics.compactMap { comic in
             guard let identity = ComicSyncIdentity.v2Value(for: comic, sourcesByID: sourcesByID) else { return nil }

@@ -15,10 +15,12 @@ struct ComicBookmark: Identifiable, Codable, Hashable, Sendable {
     var id: UUID
     var pageIndex: Int
     var note: String
+    var editedAt: Date?
 
     init(pageIndex: Int, note: String = "") {
         self.id = UUID()
         self.pageIndex = pageIndex
+        self.editedAt = Date()
         self.note = note
     }
 
@@ -26,6 +28,7 @@ struct ComicBookmark: Identifiable, Codable, Hashable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         pageIndex = try container.decode(Int.self, forKey: .pageIndex)
+        editedAt = try container.decodeIfPresent(Date.self, forKey: .editedAt)
         note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
     }
 }
@@ -86,6 +89,8 @@ struct ComicBook: Identifiable, Codable, Hashable, Sendable {
     var currentPageIndex: Int
     var furthestPageIndex: Int
     var progressUpdatedAt: Date
+    var progressResetAt: Date?
+    var removedBookmarks: [UUID: Date] = [:]
     var metadataUpdatedAt: Date
     var hasBeenOpened: Bool
     var scrollProgress: Double
@@ -217,6 +222,8 @@ struct ComicBook: Identifiable, Codable, Hashable, Sendable {
         seriesID = try container.decodeIfPresent(UUID.self, forKey: .seriesID)
         currentPageIndex = try container.decodeIfPresent(Int.self, forKey: .currentPageIndex) ?? 0
         furthestPageIndex = max(currentPageIndex, try container.decodeIfPresent(Int.self, forKey: .furthestPageIndex) ?? currentPageIndex)
+        progressResetAt = try container.decodeIfPresent(Date.self, forKey: .progressResetAt)
+        removedBookmarks = try container.decodeIfPresent([UUID: Date].self, forKey: .removedBookmarks) ?? [:]
         progressUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .progressUpdatedAt) ?? .distantPast
         metadataUpdatedAt = try container.decodeIfPresent(Date.self, forKey: .metadataUpdatedAt) ?? .distantPast
         hasBeenOpened = try container.decodeIfPresent(Bool.self, forKey: .hasBeenOpened) ?? (currentPageIndex > 0)

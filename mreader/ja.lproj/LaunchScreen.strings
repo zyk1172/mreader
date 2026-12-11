@@ -1,4 +1,4 @@
 /* Class = "UILabel"; text = "MReader · 读懂每一页"; ObjectID = "mainLabel"; */
-"mainLabel.text" = "MReader · 读懂每一页";
+"mainLabel.text" = "MReader · すべてのページを楽しもう";
 /* Class = "UILabel"; text = "本地书架 · AI 翻译 · 沉浸阅读"; ObjectID = "capabilitiesLabel"; */
-"capabilitiesLabel.text" = "本地书架 · AI 翻译 · 沉浸阅读";
+"capabilitiesLabel.text" = "本棚 · AI翻訳 · 没入して読む";
