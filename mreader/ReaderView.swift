@@ -1583,7 +1583,7 @@ struct ReaderView: View {
         )
     }
 
-    var body: some View {
+    private var readerRootView: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -1860,6 +1860,10 @@ struct ReaderView: View {
         }
         .defersSystemGestures(on: .horizontal) // 将水平滑动优先级完全交给翻页
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var readerSheetPresentationView: some View {
+        readerRootView
         .confirmationDialog("reader.translatePage".localized, isPresented: $showTranslationRoute, titleVisibility: .visible) {
             Button("reader.translatePage".localized) { beginPageTranslation() }
             Button("reader.translateOnDevice".localized) {
@@ -1909,6 +1913,10 @@ struct ReaderView: View {
                 }
             )
         }
+    }
+
+    private var readerLifecycleView: some View {
+        readerSheetPresentationView
         .alert("reader.bookmarkEditNote".localized, isPresented: $showBookmarkNoteAlert) {
             TextField("reader.bookmarkNotePlaceholder".localized, text: $bookmarkNoteText)
             Button("nav.cancel".localized, role: .cancel) {
@@ -2002,6 +2010,10 @@ struct ReaderView: View {
                 checkBurnInProtection()
             }
         }
+    }
+
+    var body: some View {
+        readerLifecycleView
         .statusBar(hidden: true)
         .onChange(of: currentPageIndex) { oldValue, newValue in
             let clampedValue = min(max(newValue, 0), max(0, manager.pages.count - 1))
