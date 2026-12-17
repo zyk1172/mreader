@@ -1583,6 +1583,31 @@ struct ReaderView: View {
         )
     }
 
+    private var pageTapOverlay: some View {
+        let isPagedMode = readingMode == .horizontalPage || readingMode == .verticalPage || readingMode == .doublePage
+        let onPreviousPage: () -> Void
+        let onNextPage: () -> Void
+        if horizontalControlsAreRTL {
+            onPreviousPage = nextContainerPage
+            onNextPage = previousContainerPage
+        } else {
+            onPreviousPage = previousContainerPage
+            onNextPage = nextContainerPage
+        }
+
+        return ReaderPageTapOverlay(
+            isEnabled: isPagedMode && !showControls && !showComicSettings,
+            onPreviousPage: onPreviousPage,
+            onNextPage: onNextPage,
+            onLongPress: {
+                guard comic.isAITranslationEnabled else { return }
+                requestPageTranslation()
+            }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+    }
+
     private var readerRootView: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -1712,17 +1737,7 @@ struct ReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
 
-            ReaderPageTapOverlay(
-                isEnabled: (readingMode == .horizontalPage || readingMode == .verticalPage || readingMode == .doublePage) && !showControls && !showComicSettings,
-                onPreviousPage: horizontalControlsAreRTL ? nextContainerPage : previousContainerPage,
-                onNextPage: horizontalControlsAreRTL ? previousContainerPage : nextContainerPage,
-                onLongPress: {
-                    guard comic.isAITranslationEnabled else { return }
-                    requestPageTranslation()
-                }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea()
+            pageTapOverlay
 
             if isAITranslationInProgress && reduceMotion {
                 Label("reader.translatingPage".localized, systemImage: "character.bubble")
