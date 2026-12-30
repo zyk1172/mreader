@@ -261,7 +261,6 @@ struct ContentView: View {
     @State private var lockComicRequest: ComicBook?
     @State private var resetProgressRequest: ComicBook?
     @State private var hiddenKomgaVersion = 0
-    @State private var mediaSources: [MediaSource] = []
     @State private var hiddenKomgaComics: [HiddenKomgaComic] = []
     @State private var isRefreshingLibraries = false
     @State private var settingsRestoreNotice: SettingsRestoreNotice?
@@ -294,6 +293,8 @@ struct ContentView: View {
 
     @State private var renamingSeries: ComicSeries?
 
+    private var mediaSources: [MediaSource] { library.mediaSources }
+
     private var hasAnyLibrarySource: Bool {
         uiTestingFixtureComic != nil
             || hasLibraryRoot
@@ -303,7 +304,7 @@ struct ContentView: View {
     private var displayableComics: [ComicBook] {
         _ = hiddenKomgaVersion
         let hiddenKeys = Set(hiddenKomgaComics.map(\.key))
-        let displayableComics = library.comics.filter { comic in
+        let displayableComics = library.activeComics.filter { comic in
             guard let hiddenKey = KomgaProvider.hiddenKey(for: comic) else { return true }
             return !hiddenKeys.contains(hiddenKey)
         }
@@ -433,14 +434,14 @@ struct ContentView: View {
             }
             .sheet(item: $backgroundTaskDestination) { destination in
                 if case .offlineTranslation(let comicID, _) = destination,
-                   let comic = library.comics.first(where: { $0.id == comicID }) {
+                   let comic = library.activeComics.first(where: { $0.id == comicID }) {
                     OfflineTranslationProgressView(comic: comic) {
                         backgroundTaskDestination = nil
                     }
                 }
             }
             .sheet(isPresented: $showActivity) {
-                ShelfActivityView(comics: library.comics)
+                ShelfActivityView(comics: library.activeComics)
             }
             .sheet(item: $backupPasswordRequest) { request in
                 BackupPasswordView(
@@ -466,7 +467,8 @@ struct ContentView: View {
                 }
             }
             .task {
-                await reloadMediaSourceState()
+                await library.waitUntilLoaded()
+                await reloadHiddenKomgaComics()
                 iCloudSync.start { payload in
                     library.applySyncedMetadata(payload, mediaSources: mediaSources)
                     readingActivity.mergeSyncedDays(
@@ -497,10 +499,8 @@ struct ContentView: View {
             .accessibilityIdentifier("mreader.shelf.root")
     }
 
-    private func reloadMediaSourceState() async {
-        let state = await RemoteSourceRuntimeService.shelfState()
-        mediaSources = state.sources
-        hiddenKomgaComics = state.hiddenComics
+    private func reloadHiddenKomgaComics() async {
+        hiddenKomgaComics = await RemoteSourceRuntimeService.shelfState().hiddenComics
     }
 
     private struct AlertModifiers: ViewModifier {
@@ -1165,7 +1165,7 @@ struct ContentView: View {
                 }
                 .tag(MainShelfPage.statistics)
         }
-        .task(id: library.comics.count) {
+        .task(id: library.activeComics.count) {
             let topComics = Array(continueReadingComics.prefix(3))
             RemotePagePrefetcher.shared.previewPrefetch(comics: topComics)
         }
@@ -1243,7 +1243,7 @@ struct ContentView: View {
 
     private var remoteSourceLink: some View {
         NavigationLink("mediaSources.add".localized) {
-            MediaSourceSettingsView(library: library) { Task { await reloadMediaSourceState() } }
+            MediaSourceSettingsView(library: library) { Task { await reloadHiddenKomgaComics() } }
         }
     }
 
@@ -1402,13 +1402,13 @@ struct ContentView: View {
                 Button {
                     toggleSelection(for: comic)
                 } label: {
-                    ComicCoverCard(comic: comic, isSelected: selectedComicIDs.contains(comic.id), cardWidth: cardWidth)
+                    ComicCoverCard(comic: comic, sourceName: library.sourceName(for: comic), isSelected: selectedComicIDs.contains(comic.id), cardWidth: cardWidth)
                 }
             } else {
                 Button {
                     openReader(comic)
                 } label: {
-                    ComicCoverCard(comic: comic, cardWidth: cardWidth)
+                    ComicCoverCard(comic: comic, sourceName: library.sourceName(for: comic), cardWidth: cardWidth)
                 }
             }
         }
@@ -1433,7 +1433,7 @@ struct ContentView: View {
                 }
             } else {
                 NavigationLink {
-                    SeriesDetailView(series: series, comics: comics, allComics: sortedComicsByTitle(visibleComics)) { comicID in
+                    SeriesDetailView(series: series, comics: comics, allComics: sortedComicsByTitle(visibleComics), sourceName: library.sourceName(for:)) { comicID in
                         _ = library.moveComicToSeries(comicID, toSeries: series.id)
                     } onRemove: { comicID in
                         _ = library.moveComicToSeries(comicID, toSeries: nil)
@@ -1556,7 +1556,7 @@ struct ContentView: View {
                 }
             } else {
                 NavigationLink {
-                    SeriesDetailView(series: series, comics: comics, allComics: sortedComicsByTitle(visibleComics)) { comicID in
+                    SeriesDetailView(series: series, comics: comics, allComics: sortedComicsByTitle(visibleComics), sourceName: library.sourceName(for:)) { comicID in
                         _ = library.moveComicToSeries(comicID, toSeries: series.id)
                     } onRemove: { comicID in
                         _ = library.moveComicToSeries(comicID, toSeries: nil)
@@ -1723,7 +1723,7 @@ struct ContentView: View {
                 MediaSourceSettingsView(
                     library: library,
                     onSourcesChanged: {
-                        Task { await reloadMediaSourceState() }
+                        Task { await reloadHiddenKomgaComics() }
                     }
                 )
             } label: {
@@ -1840,7 +1840,7 @@ struct ContentView: View {
     private func requestDeleteSelectedItems() {
         guard !selectedComicIDs.isEmpty || !selectedSeriesIDs.isEmpty else { return }
         HapticManager.shared.play(.heavy)
-        let singles = library.comics.filter { selectedComicIDs.contains($0.id) && $0.seriesID.map(selectedSeriesIDs.contains) != true }
+        let singles = library.activeComics.filter { selectedComicIDs.contains($0.id) && $0.seriesID.map(selectedSeriesIDs.contains) != true }
         let local = singles.filter { $0.sourceType == .local }.count + library.series.filter { selectedSeriesIDs.contains($0.id) && $0.libraryPath != nil }.count
         let remote = singles.filter { $0.sourceType == .komga }.count
         let shelf = singles.filter { $0.sourceType == .opds }.count + library.series.filter { selectedSeriesIDs.contains($0.id) && $0.libraryPath == nil }.count
@@ -1914,7 +1914,7 @@ struct ContentView: View {
         Task {
             let sourceName = await KomgaProvider.sourceName(for: comic)
             await KomgaProvider.hideComic(comic, sourceName: sourceName)
-            await reloadMediaSourceState()
+            await reloadHiddenKomgaComics()
             withAnimation(.default) {
                 hiddenKomgaVersion += 1
             }
@@ -1948,7 +1948,7 @@ struct ContentView: View {
 
     private func openBackgroundTask(_ destination: BackgroundTaskDestination) {
         guard case .offlineTranslation(let comicID, _) = destination,
-              let comic = library.comics.first(where: { $0.id == comicID }) else { return }
+              let comic = library.activeComics.first(where: { $0.id == comicID }) else { return }
         if comic.isLocked {
             authenticateLockedComic(comic) { backgroundTaskDestination = destination }
         } else {
@@ -2406,7 +2406,8 @@ struct ContentView: View {
             isBurnInProtectionEnabled = backup.isBurnInProtectionEnabled ?? isBurnInProtectionEnabled
             isICloudMetadataSyncEnabled = backup.isICloudMetadataSyncEnabled ?? isICloudMetadataSyncEnabled
             try await restoreMediaSources(from: backup.mediaSources ?? [])
-            await reloadMediaSourceState()
+            await library.reloadMediaSources()
+            await reloadHiddenKomgaComics()
             Task {
                 await library.syncAllLibrariesAsync()
             }
@@ -2716,6 +2717,7 @@ enum ShelfCardMetrics {
 
 struct ComicCoverCard: View {
     let comic: ComicBook
+    var sourceName: String? = nil
     var isSelected = false
     var cardWidth: CGFloat = 160
 
@@ -2767,13 +2769,15 @@ struct ComicCoverCard: View {
                 .frame(width: cardWidth, height: ShelfCardMetrics.progressHeight)
 
             HStack {
-                Text(sourceLabel(for: comic))
+                Text(sourceName ?? sourceLabel(for: comic))
+                    .lineLimit(1)
                 if comic.sourceType == .local && comic.fileSize > 0 {
                     Text("·")
                     Text(formattedFileSize(comic.fileSize))
                 }
                 Spacer()
                 Text("comic.pagesCount".localizedFormat(comic.totalPages))
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -3963,7 +3967,7 @@ struct StorageManagerView: View {
     @State private var isClearingCaches = false
 
     private var estimatedPages: Int {
-        library.comics.reduce(0) { $0 + $1.totalPages }
+        library.activeComics.reduce(0) { $0 + $1.totalPages }
     }
 
     var body: some View {
@@ -3971,7 +3975,7 @@ struct StorageManagerView: View {
             List {
                 Section(header: Text("localLibrary.title".localized)) {
                     LabeledContent("storage.seriesCount".localized, value: "\(library.series.count)")
-                    LabeledContent("storage.comicCountLabel".localized, value: "\(library.comics.count)")
+                    LabeledContent("storage.comicCountLabel".localized, value: "\(library.activeComics.count)")
                     LabeledContent("storage.imagePages".localized, value: "\(estimatedPages)")
                     if library.unsupportedLocalArchiveCount > 0 {
                         Text("import.unsupportedArchives".localizedFormat(library.unsupportedLocalArchiveCount))
@@ -4157,6 +4161,7 @@ struct SeriesDetailView: View {
     let series: ComicSeries
     let comics: [ComicBook]
     let allComics: [ComicBook]
+    let sourceName: (ComicBook) -> String?
     let onAdd: (UUID) -> Void
     let onRemove: (UUID) -> Void
     let onImportFiles: () -> Void
@@ -4217,7 +4222,7 @@ struct SeriesDetailView: View {
                                 Button {
                                     onOpen(comic)
                                 } label: {
-                                    ComicCoverCard(comic: comic, cardWidth: cardWidth)
+                                    ComicCoverCard(comic: comic, sourceName: sourceName(comic), cardWidth: cardWidth)
                                 }
                                 .frame(width: cardWidth, height: ShelfCardMetrics.cardHeight(for: cardWidth), alignment: .top)
                                 .contentShape(Rectangle())

@@ -87,6 +87,24 @@ actor MediaSourceRepository {
         try persistSources(Self.sortedSources(sources))
     }
 
+    func setSourceEnabled(id: UUID, isEnabled: Bool) throws {
+        var sources = loadSources()
+        guard let index = sources.firstIndex(where: { $0.id == id }) else {
+            throw MediaSourceError.notFound
+        }
+        guard sources[index].isEnabled != isEnabled else { return }
+        sources[index].isEnabled = isEnabled
+        try persistSources(sources)
+    }
+
+    func recordSourceSync(id: UUID, at date: Date) throws {
+        var sources = loadSources()
+        guard let index = sources.firstIndex(where: { $0.id == id && $0.isEnabled }) else { return }
+        // A sync can finish after settings have changed. Update only the timestamp.
+        sources[index].lastSyncAt = date
+        try persistSources(sources)
+    }
+
     func removeSource(id: UUID) throws {
         var sources = loadSources()
         sources.removeAll { $0.id == id }

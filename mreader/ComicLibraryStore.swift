@@ -232,6 +232,7 @@ private actor ComicLibraryDiskStore {
 final class ComicLibraryStore: ObservableObject {
     @Published private(set) var comics: [ComicBook] = []
     @Published private(set) var series: [ComicSeries] = []
+    @Published private(set) var mediaSources: [MediaSource] = []
     @Published private(set) var mediaSyncErrors: [MediaSourceType: String] = [:]
     @Published private(set) var libraryLoadIssues: [String] = []
     @Published private(set) var isLoaded = false
@@ -239,6 +240,7 @@ final class ComicLibraryStore: ObservableObject {
 
     private let libraryURL: URL
     private let seriesURL: URL
+    private let mediaSourceRepository: MediaSourceRepository
     private let diskStore = ComicLibraryDiskStore()
     private let syncCoordinator = LibrarySyncCoordinator()
     private var pendingKomgaProgressTasks: [UUID: Task<Void, Never>] = [:]
@@ -273,16 +275,42 @@ final class ComicLibraryStore: ObservableObject {
             || existing.bookmarks != incoming.bookmarks
     }
 
-    init() {
-        let applicationSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    init(directoryURL: URL? = nil, mediaSourceRepository: MediaSourceRepository = .shared) {
+        let applicationSupportURL = directoryURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         libraryURL = applicationSupportURL.appendingPathComponent("library.json")
         seriesURL = applicationSupportURL.appendingPathComponent("series.json")
+        self.mediaSourceRepository = mediaSourceRepository
         ComicManager.ensureLocalLibraryExists()
         Task {
+            await reloadMediaSources()
             await load()
             purgeNetworkLibraryState()
             restoreCachedRemoteCoverPaths()
             finishInitialLoad()
+        }
+    }
+
+    /// Disabled sources keep their records in the library so later scans can merge
+    /// into the same comic IDs, including each comic's saved series membership.
+    var activeComics: [ComicBook] {
+        let disabledIDs = Set(mediaSources.filter { !$0.isEnabled && $0.type != .local }.map(\.id))
+        guard !disabledIDs.isEmpty else { return comics }
+        return comics.filter { comic in
+            comic.sourceType == .local || comic.mediaSourceID.map(disabledIDs.contains) != true
+        }
+    }
+
+    func sourceName(for comic: ComicBook) -> String? {
+        guard comic.sourceType != .local,
+              let source = mediaSources.first(where: { $0.id == comic.mediaSourceID }) else { return nil }
+        let name = source.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    func reloadMediaSources() async {
+        let sources = await mediaSourceRepository.loadSources()
+        if mediaSources != sources {
+            mediaSources = sources
         }
     }
 
@@ -660,26 +688,16 @@ final class ComicLibraryStore: ObservableObject {
     }
 
     private func performKomgaSourcesSync(sourceIDs: Set<UUID>? = nil) async -> Int {
-        let loadedSources = await KomgaProvider.loadSources().filter { $0.type == .komga }
-        let enabledSourceIDs = Set(
-            loadedSources
-                .filter { source in
-                    source.isEnabled && (sourceIDs?.contains(source.id) ?? true)
-                }
-                .map(\.id)
-        )
-        lastKomgaStartupSourceCount = enabledSourceIDs.count
-        let disabledSourceIDs = Set(loadedSources.filter { !$0.isEnabled }.map(\.id))
-        let oldDisabledCount = comics.count
-        comics.removeAll { comic in
-            guard comic.sourceType == .komga, let sourceID = comic.mediaSourceID else { return false }
-            return disabledSourceIDs.contains(sourceID)
-        }
-        let results = await KomgaProvider.syncEnabledSources(sourceIDs: sourceIDs)
-        var changed = comics.count != oldDisabledCount
+        await reloadMediaSources()
+        let enabledSourceIDs = enabledMediaSourceIDs(type: .komga, limitedTo: sourceIDs)
+        let results = await KomgaProvider.syncEnabledSources(sourceIDs: enabledSourceIDs, repository: mediaSourceRepository)
+        await reloadMediaSources()
+        let currentSourceIDs = enabledMediaSourceIDs(type: .komga, limitedTo: sourceIDs)
+        var changed = false
         var syncedCount = 0
+        var successfulSourceCount = 0
         var errors: [String] = []
-        for result in results {
+        for result in results where currentSourceIDs.contains(result.source.id) {
             if let error = result.error {
                 errors.append("\(result.source.name): \(error.localizedDescription)")
                 MReaderLog.reader.error(
@@ -703,10 +721,12 @@ final class ComicLibraryStore: ObservableObject {
                 MReaderLog.reader.notice(
                     "Komga sync incomplete; skipped missing-item cleanup source=\(result.source.id.uuidString, privacy: .public)"
                 )
+            } else {
+                successfulSourceCount += 1
             }
         }
-        let successfulSourceCount = results.filter { $0.error == nil && $0.isAuthoritative }.count
-        lastKomgaStartupFailureCount = max(enabledSourceIDs.count - successfulSourceCount, 0)
+        lastKomgaStartupSourceCount = enabledSourceIDs.intersection(currentSourceIDs).count
+        lastKomgaStartupFailureCount = max(lastKomgaStartupSourceCount - successfulSourceCount, 0)
         if changed {
             sortAndSave()
         }
@@ -715,10 +735,7 @@ final class ComicLibraryStore: ObservableObject {
     }
 
     func removeKomgaSource(id: UUID) {
-        for comic in comics where comic.sourceType == .komga && comic.mediaSourceID == id {
-            pendingKomgaProgressTasks[comic.id]?.cancel()
-            pendingKomgaProgressTasks[comic.id] = nil
-        }
+        cancelPendingKomgaProgress(sourceID: id)
         let oldCount = comics.count
         comics.removeAll { $0.sourceType == .komga && $0.mediaSourceID == id }
         if comics.count != oldCount {
@@ -746,26 +763,16 @@ final class ComicLibraryStore: ObservableObject {
     }
 
     private func performOPDSSourcesSync(sourceIDs: Set<UUID>? = nil) async -> Int {
-        let loadedSources = await KomgaProvider.loadSources().filter { $0.type == .opds }
-        let enabledSourceIDs = Set(
-            loadedSources
-                .filter { source in
-                    source.isEnabled && (sourceIDs?.contains(source.id) ?? true)
-                }
-                .map(\.id)
-        )
-        lastOPDSStartupSourceCount = enabledSourceIDs.count
-        let disabledSourceIDs = Set(loadedSources.filter { !$0.isEnabled }.map(\.id))
-        let oldDisabledCount = comics.count
-        comics.removeAll { comic in
-            guard comic.sourceType == .opds, let sourceID = comic.mediaSourceID else { return false }
-            return disabledSourceIDs.contains(sourceID)
-        }
-        let results = await OPDSProvider.syncEnabledSources(sourceIDs: sourceIDs)
-        var changed = comics.count != oldDisabledCount
+        await reloadMediaSources()
+        let enabledSourceIDs = enabledMediaSourceIDs(type: .opds, limitedTo: sourceIDs)
+        let results = await OPDSProvider.syncEnabledSources(sourceIDs: enabledSourceIDs, repository: mediaSourceRepository)
+        await reloadMediaSources()
+        let currentSourceIDs = enabledMediaSourceIDs(type: .opds, limitedTo: sourceIDs)
+        var changed = false
         var syncedCount = 0
+        var successfulSourceCount = 0
         var errors: [String] = []
-        for result in results {
+        for result in results where currentSourceIDs.contains(result.source.id) {
             if let error = result.error {
                 errors.append("\(result.source.name): \(error.localizedDescription)")
                 MReaderLog.reader.error(
@@ -774,6 +781,7 @@ final class ComicLibraryStore: ObservableObject {
                 continue
             }
             syncedCount += result.comics.count
+            if result.isAuthoritative { successfulSourceCount += 1 }
             if applyRemoteScan(
                 result.comics,
                 sourceID: result.source.id,
@@ -783,8 +791,8 @@ final class ComicLibraryStore: ObservableObject {
                 changed = true
             }
         }
-        let successfulSourceCount = results.filter { $0.error == nil && $0.isAuthoritative }.count
-        lastOPDSStartupFailureCount = max(enabledSourceIDs.count - successfulSourceCount, 0)
+        lastOPDSStartupSourceCount = enabledSourceIDs.intersection(currentSourceIDs).count
+        lastOPDSStartupFailureCount = max(lastOPDSStartupSourceCount - successfulSourceCount, 0)
         if changed {
             sortAndSave()
         }
@@ -801,30 +809,23 @@ final class ComicLibraryStore: ObservableObject {
         }
     }
 
-    func setKomgaSourceEnabled(id: UUID, isEnabled: Bool) async {
-        var sources = await KomgaProvider.loadSources()
-        guard let index = sources.firstIndex(where: { $0.id == id }) else { return }
-        sources[index].isEnabled = isEnabled
-        try? await KomgaProvider.updateSource(sources[index])
-        if isEnabled {
-            await syncKomgaSources()
-        } else {
-            removeKomgaSource(id: id)
+    private func enabledMediaSourceIDs(type: MediaSourceType, limitedTo sourceIDs: Set<UUID>?) -> Set<UUID> {
+        Set(mediaSources.lazy.filter {
+            $0.type == type && $0.isEnabled && (sourceIDs?.contains($0.id) ?? true)
+        }.map(\.id))
+    }
+
+    func setMediaSourceEnabled(id: UUID, isEnabled: Bool) async throws {
+        try await mediaSourceRepository.setSourceEnabled(id: id, isEnabled: isEnabled)
+        await reloadMediaSources()
+        if mediaSources.contains(where: { $0.id == id && $0.type == .komga && !$0.isEnabled }) {
+            cancelPendingKomgaProgress(sourceID: id)
         }
     }
 
-    func setMediaSourceEnabled(id: UUID, isEnabled: Bool) async {
-        guard let source = await KomgaProvider.loadSources().first(where: { $0.id == id }) else { return }
-        var updatedSource = source
-        updatedSource.isEnabled = isEnabled
-        try? await KomgaProvider.updateSource(updatedSource)
-        switch source.type {
-        case .komga:
-            if isEnabled { _ = await syncKomgaSources() } else { removeKomgaSource(id: id) }
-        case .opds:
-            if isEnabled { _ = await syncOPDSSources() } else { removeOPDSSource(id: id) }
-        case .local:
-            break
+    private func cancelPendingKomgaProgress(sourceID: UUID) {
+        for comic in comics where comic.sourceType == .komga && comic.mediaSourceID == sourceID {
+            pendingKomgaProgressTasks.removeValue(forKey: comic.id)?.cancel()
         }
     }
 
@@ -922,7 +923,7 @@ final class ComicLibraryStore: ObservableObject {
     }
 
     func rebuildThumbnails(for comicIDs: Set<UUID>, seriesIDs: Set<UUID>) {
-        let seriesComicIDs = Set(comics.filter { comic in
+        let seriesComicIDs = Set(activeComics.filter { comic in
             guard let seriesID = comic.seriesID else { return false }
             return seriesIDs.contains(seriesID)
         }.map(\.id))
@@ -941,9 +942,13 @@ final class ComicLibraryStore: ObservableObject {
     func deleteSeries(id: UUID) async throws {
         guard let item = series.first(where: { $0.id == id }) else { return }
         if let path = item.libraryPath { try ComicManager.deleteLibraryPath(path) }
-        let members = comics.filter { $0.seriesID == id }
+        let members = activeComics.filter { $0.seriesID == id }
         for comic in members { await cleanRemovedComic(comic) }
-        comics.removeAll { $0.seriesID == id }
+        let removedIDs = Set(members.map(\.id))
+        comics.removeAll { removedIDs.contains($0.id) && $0.seriesID == id }
+        for index in comics.indices where comics[index].seriesID == id {
+            comics[index].seriesID = nil
+        }
         series.removeAll { $0.id == id }
         save()
         saveSeries()
@@ -977,9 +982,10 @@ final class ComicLibraryStore: ObservableObject {
     }
 
     func markSeriesAsRead(seriesID: UUID) {
+        let unreadIDs = Set(activeComics.filter { $0.seriesID == seriesID && !ComicReadingProgress.isFinished($0) }.map(\.id))
         var changed = false
         var updatedKomgaComics: [ComicBook] = []
-        for index in comics.indices where comics[index].seriesID == seriesID && !ComicReadingProgress.isFinished(comics[index]) {
+        for index in comics.indices where unreadIDs.contains(comics[index].id) {
             comics[index].currentPageIndex = max(comics[index].totalPages - 1, 0)
             comics[index].furthestPageIndex = comics[index].currentPageIndex
             comics[index].progressUpdatedAt = Date()
