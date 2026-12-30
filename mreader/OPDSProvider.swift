@@ -70,12 +70,9 @@ nonisolated enum OPDSProvider {
         return source
     }
 
-    static func syncEnabledSources(sourceIDs: Set<UUID>? = nil) async -> [OPDSSourceSyncResult] {
+    static func syncEnabledSources(sourceIDs: Set<UUID>, repository: MediaSourceRepository) async -> [OPDSSourceSyncResult] {
         var results: [OPDSSourceSyncResult] = []
-        var sources = await KomgaProvider.loadSources().filter { $0.type == .opds && $0.isEnabled }
-        if let sourceIDs {
-            sources = sources.filter { sourceIDs.contains($0.id) }
-        }
+        let sources = await repository.loadSources().filter { $0.type == .opds && $0.isEnabled && sourceIDs.contains($0.id) }
         for source in sources {
             do {
                 guard let credential = KomgaProvider.apiKey(for: source.id) else {
@@ -86,12 +83,10 @@ nonisolated enum OPDSProvider {
                 resolvedSource.baseURL = resolvedURL
                 let publications = try await OPDSClient(source: resolvedSource, credential: credential).publications()
                 let comics = publications.map { makeComic(source: source, publication: $0) }
-                var updatedSource = source
-                updatedSource.lastSyncAt = Date()
-                try? await KomgaProvider.updateSource(updatedSource)
+                try? await repository.recordSourceSync(id: source.id, at: Date())
                 results.append(
                     OPDSSourceSyncResult(
-                        source: updatedSource,
+                        source: source,
                         comics: comics,
                         isAuthoritative: true,
                         error: nil

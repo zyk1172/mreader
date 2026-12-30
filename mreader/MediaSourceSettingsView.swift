@@ -5,7 +5,6 @@ struct MediaSourceSettingsView: View {
     var onSourcesChanged: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
-    @State private var sources: [MediaSource] = []
     @State private var sourceType = MediaSourceType.komga
     @State private var name = "Komga"
     @State private var baseURL = ""
@@ -26,6 +25,8 @@ struct MediaSourceSettingsView: View {
     @State private var editStatusMessage: String?
     @State private var editStatusIsError = false
     @State private var sourcePendingRemoval: MediaSource?
+
+    private var sources: [MediaSource] { library.mediaSources }
 
     var body: some View {
         NavigationStack {
@@ -195,8 +196,8 @@ struct MediaSourceSettingsView: View {
                     dismiss()
                 }
             }
-            .onAppear {
-                reloadSources()
+            .task {
+                await library.reloadMediaSources()
                 reloadHiddenComics()
             }
             .onDisappear {
@@ -284,12 +285,20 @@ struct MediaSourceSettingsView: View {
         Binding {
             sources.first(where: { $0.id == source.id })?.isEnabled ?? source.isEnabled
         } set: { enabled in
-            guard let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
-            sources[index].isEnabled = enabled
-            let sourceID = sources[index].id
             Task {
-                await library.setMediaSourceEnabled(id: sourceID, isEnabled: enabled)
-                reloadSources()
+                do {
+                    try await library.setMediaSourceEnabled(id: source.id, isEnabled: enabled)
+                    if enabled {
+                        switch source.type {
+                        case .komga: await library.syncKomgaSources()
+                        case .opds: await library.syncOPDSSources()
+                        case .local: break
+                        }
+                    }
+                } catch {
+                    statusIsError = true
+                    statusMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -330,7 +339,7 @@ struct MediaSourceSettingsView: View {
                 case .local:
                     throw MediaSourceError.invalidResponse
                 }
-                reloadSources()
+                await library.reloadMediaSources()
                 reloadHiddenComics()
                 apiKey = ""
                 lanURL = ""
@@ -371,7 +380,6 @@ struct MediaSourceSettingsView: View {
                 statusMessage = "mediaSources.refreshComplete".localizedFormat(syncedCount, source.type == .opds ? "OPDS" : "Komga")
                 HapticManager.shared.play(.success)
             }
-            reloadSources()
             reloadHiddenComics()
         }
     }
@@ -385,19 +393,13 @@ struct MediaSourceSettingsView: View {
                 } else {
                     library.removeKomgaSource(id: source.id)
                 }
-                reloadSources()
+                await library.reloadMediaSources()
                 reloadHiddenComics()
                 HapticManager.shared.play(.heavy)
             } catch {
                 statusIsError = true
                 statusMessage = error.localizedDescription
             }
-        }
-    }
-
-    private func reloadSources() {
-        Task {
-            sources = await RemoteSourceRuntimeService.shelfState().sources
         }
     }
 
@@ -464,7 +466,7 @@ struct MediaSourceSettingsView: View {
                     break
                 }
                 try await KomgaProvider.updateSource(updatedSource)
-                reloadSources()
+                await library.reloadMediaSources()
                 reloadHiddenComics()
                 if source.type == .opds {
                     _ = await library.syncOPDSSources()

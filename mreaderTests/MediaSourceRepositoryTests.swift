@@ -30,6 +30,33 @@ struct MediaSourceRepositoryTests {
     }
 
     @Test
+    func syncCompletionPreservesRenamedDisabledAndRemovedSources() async throws {
+        let (repository, cleanup) = try makeRepository()
+        defer { cleanup() }
+        let source = MediaSource(name: "Original", type: .komga, baseURL: "https://example.invalid")
+        try await repository.updateSource(source)
+
+        var renamed = source
+        renamed.name = "Renamed"
+        try await repository.updateSource(renamed)
+        let firstSync = Date(timeIntervalSince1970: 100)
+        try await repository.recordSourceSync(id: source.id, at: firstSync)
+        #expect(await repository.loadSources().first?.name == renamed.name)
+        #expect(await repository.loadSources().first?.lastSyncAt == firstSync)
+
+        try await repository.setSourceEnabled(id: source.id, isEnabled: false)
+        let lateSync = Date(timeIntervalSince1970: 200)
+        try await repository.recordSourceSync(id: source.id, at: lateSync)
+        let disabled = await repository.loadSources().first
+        #expect(disabled?.isEnabled == false)
+        #expect(disabled?.lastSyncAt == firstSync)
+
+        try await repository.removeSource(id: source.id)
+        try await repository.recordSourceSync(id: source.id, at: lateSync)
+        #expect(await repository.loadSources().isEmpty)
+    }
+
+    @Test
     func concurrentHiddenUpdatesAndRemovalsUseLatestActorState() async throws {
         let (repository, cleanup) = try makeRepository()
         defer { cleanup() }
