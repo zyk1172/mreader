@@ -91,6 +91,13 @@
 "reader.scrollSpeed.slow" = "慢";
 "reader.scrollSpeed.standard" = "标准";
 "reader.scrollSpeed.fast" = "快";
+"reader.autoAdvance.scroll" = "自动滚动";
+"reader.autoAdvance.turn" = "自动翻页";
+"reader.autoAdvance.screenInterval" = "每屏 %ld 秒";
+"reader.autoAdvance.pageInterval" = "每页 %ld 秒";
+"reader.autoAdvance.spreadInterval" = "每个跨页 %ld 秒";
+"reader.autoAdvance.start" = "开始";
+"reader.autoAdvance.pause" = "暂停";
 
 /* OCR Settings */
 "ocr.localMode" = "本地 OCR";

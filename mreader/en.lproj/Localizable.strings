@@ -91,6 +91,13 @@
 "reader.scrollSpeed.slow" = "Slow";
 "reader.scrollSpeed.standard" = "Standard";
 "reader.scrollSpeed.fast" = "Fast";
+"reader.autoAdvance.scroll" = "Auto Scroll";
+"reader.autoAdvance.turn" = "Auto Page Turn";
+"reader.autoAdvance.screenInterval" = "%ld sec per screen";
+"reader.autoAdvance.pageInterval" = "%ld sec per page";
+"reader.autoAdvance.spreadInterval" = "%ld sec per spread";
+"reader.autoAdvance.start" = "Start";
+"reader.autoAdvance.pause" = "Pause";
 
 /* OCR Settings */
 "ocr.localMode" = "On-Device OCR";

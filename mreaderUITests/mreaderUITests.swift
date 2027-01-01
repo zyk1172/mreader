@@ -243,6 +243,54 @@ final class mreaderUITests: XCTestCase {
         assertPaging(argument: "-mreader-ui-testing-double", nextPage: 3, forward: .left, backward: .right)
     }
 
+    func testAutomaticPageTurnAdvancesBySpreadAndStopsAtEnd() {
+        let (app, progress) = openAutoAdvanceFixture(arguments: [
+            "-mreader-ui-testing-double", "-mreader-ui-testing-rtl", "-reader_auto_page_turn_seconds", "2"
+        ])
+        autoAdvanceToggle(in: app).tap()
+
+        XCTAssertTrue(progress.wait(for: \.label, toEqual: "3 / 5", timeout: timeout))
+        XCTAssertTrue(progress.wait(for: \.label, toEqual: "5 / 5", timeout: timeout))
+        XCTAssertFalse(autoAdvanceToggle(in: app).isEnabled, "There is no spread to advance to from the final page")
+    }
+
+    func testAutomaticScrollCrossesAPageAndCanBePaused() {
+        let (app, progress) = openAutoAdvanceFixture(arguments: [
+            "-mreader-ui-testing-scroll", "-reader_auto_scroll_seconds_per_screen", "3"
+        ])
+        autoAdvanceToggle(in: app).tap()
+
+        XCTAssertTrue(
+            progress.wait(for: \.label, toEqual: "2 / 5", timeout: timeout),
+            "Automatic scroll should reach page 2 from page 1. Observed: \(progress.label)"
+        )
+        let pause = autoAdvanceToggle(in: app)
+        XCTAssertEqual(pause.label, "Pause")
+        pause.tap()
+        XCTAssertEqual(autoAdvanceToggle(in: app).label, "Start")
+    }
+
+    private func openAutoAdvanceFixture(arguments: [String]) -> (XCUIApplication, XCUIElement) {
+        let app = XCUIApplication()
+        app.launchArguments += ["-mreader-ui-testing", "-AppleLanguages", "(en)"] + arguments
+        app.launch()
+        let openReader = element("mreader.shelf.uiTestingFixture", in: app)
+        XCTAssertTrue(openReader.waitForExistence(timeout: timeout))
+        openReader.tap()
+        let progress = app.staticTexts["mreader.reader.progress"].firstMatch
+        XCTAssertTrue(progress.wait(for: \.label, toEqual: "1 / 5", timeout: timeout))
+        return (app, progress)
+    }
+
+    private func autoAdvanceToggle(in app: XCUIApplication) -> XCUIElement {
+        let button = app.buttons["mreader.reader.autoAdvance"].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: timeout))
+        button.tap()
+        let toggle = app.buttons["mreader.reader.autoAdvance.toggle"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: timeout))
+        return toggle
+    }
+
     private func assertPaging(argument: String, nextPage: Int, forward: UISwipeGestureRecognizer.Direction, backward: UISwipeGestureRecognizer.Direction) {
         let app = XCUIApplication()
         app.launchArguments += ["-mreader-ui-testing", argument]
