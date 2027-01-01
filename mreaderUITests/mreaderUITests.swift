@@ -260,7 +260,10 @@ final class mreaderUITests: XCTestCase {
         ])
         autoAdvanceToggle(in: app).tap()
 
-        XCTAssertTrue(progress.wait(for: \.label, toEqual: "2 / 5", timeout: timeout))
+        XCTAssertTrue(
+            progress.wait(for: \.label, toEqual: "2 / 5", timeout: timeout),
+            "Automatic scroll should reach page 2 from page 1. Observed: \(progress.label)"
+        )
         let pause = autoAdvanceToggle(in: app)
         XCTAssertEqual(pause.label, "Pause")
         pause.tap()

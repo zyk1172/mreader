@@ -115,7 +115,7 @@ jobs:
   ui-smoke:
     name: UI smoke tests
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -148,6 +148,27 @@ jobs:
             SWIFT_STRICT_CONCURRENCY=complete \
             build-for-testing
 
+      - name: Run automatic reading UI tests
+        timeout-minutes: 12
+        run: |
+          xcodebuild \
+            -project mreader.xcodeproj \
+            -scheme mreader \
+            -configuration Debug \
+            -destination "$DESTINATION" \
+            -derivedDataPath "$RUNNER_TEMP/MReaderDerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            SWIFT_STRICT_CONCURRENCY=complete \
+            -only-testing:mreaderUITests/mreaderUITests/testAutomaticPageTurnAdvancesBySpreadAndStopsAtEnd \
+            -only-testing:mreaderUITests/mreaderUITests/testAutomaticScrollCrossesAPageAndCanBePaused \
+            -parallel-testing-enabled NO \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            -test-repetition-relaunch-enabled YES \
+            -resultBundlePath "$RUNNER_TEMP/MReaderAutoReading.xcresult" \
+            test-without-building
+
       - name: Run UI smoke tests
         run: |
           xcodebuild \
@@ -160,6 +181,8 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             SWIFT_STRICT_CONCURRENCY=complete \
             -only-testing:mreaderUITests \
+            -skip-testing:mreaderUITests/mreaderUITests/testAutomaticPageTurnAdvancesBySpreadAndStopsAtEnd \
+            -skip-testing:mreaderUITests/mreaderUITests/testAutomaticScrollCrossesAPageAndCanBePaused \
             -retry-tests-on-failure \
             -test-iterations 2 \
             -test-repetition-relaunch-enabled YES \
@@ -172,6 +195,7 @@ jobs:
         with:
           name: mreader-ui-smoke-results
           path: |
+            ${{ runner.temp }}/MReaderAutoReading.xcresult
             ${{ runner.temp }}/MReaderUISmoke.xcresult
             ${{ runner.temp }}/MReaderDerivedData/Logs/Test/
           if-no-files-found: warn

@@ -43,6 +43,7 @@ struct ReaderAutoPageTurnSchedule: Equatable {
 @MainActor
 final class ReaderAutoScrollDriver {
     private weak var scrollView: UIScrollView?
+    private var displayLink: CADisplayLink?
     private var timer: Timer?
     private var lastFrameTime: CFTimeInterval?
     private var bottomReachedAt: CFTimeInterval?
@@ -54,23 +55,54 @@ final class ReaderAutoScrollDriver {
     func start(in scrollView: UIScrollView, secondsPerScreen: Double, onStop: @escaping () -> Void) {
         self.secondsPerScreen = secondsPerScreen
         self.onStop = onStop
-        if self.scrollView === scrollView, timer != nil { return }
+        if self.scrollView === scrollView, displayLink != nil || timer != nil { return }
 
-        timer?.invalidate()
+        invalidateFrameSources()
         self.scrollView = scrollView
         resetFrameState()
         let target = TickTarget(driver: self)
-        let timer = Timer(timeInterval: 1.0 / 30.0, target: target, selector: #selector(TickTarget.tick(_:)), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        let link = CADisplayLink(target: target, selector: #selector(TickTarget.displayTick(_:)))
+        displayLink = link
+        link.add(to: .main, forMode: .common)
+
+        // On a display that never delivers its first callback, keep the reader
+        // usable by measuring elapsed time with a main-run-loop timer instead.
+        let watchdog = Timer(
+            timeInterval: 0.25, target: target, selector: #selector(TickTarget.startFallback(_:)),
+            userInfo: nil, repeats: false
+        )
+        timer = watchdog
+        RunLoop.main.add(watchdog, forMode: .common)
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        invalidateFrameSources()
         scrollView = nil
         onStop = nil
         resetFrameState()
+    }
+
+    private func invalidateFrameSources() {
+        displayLink?.invalidate()
+        displayLink = nil
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func advanceFromDisplay(_ link: CADisplayLink) {
+        timer?.invalidate()
+        timer = nil
+        advance(at: link.targetTimestamp)
+    }
+
+    private func startFallback(target: TickTarget) {
+        invalidateFrameSources()
+        let fallback = Timer(
+            timeInterval: 1.0 / 60, target: target, selector: #selector(TickTarget.timerTick(_:)),
+            userInfo: nil, repeats: true
+        )
+        timer = fallback
+        RunLoop.main.add(fallback, forMode: .common)
     }
 
     private func resetFrameState() {
@@ -86,7 +118,7 @@ final class ReaderAutoScrollDriver {
         callback?()
     }
 
-    private func advance() {
+    private func advance(at frameTime: CFTimeInterval) {
         guard let scrollView, scrollView.window != nil else {
             finish()
             return
@@ -100,8 +132,7 @@ final class ReaderAutoScrollDriver {
             return
         }
 
-        let frameTime = CACurrentMediaTime()
-        let elapsed = lastFrameTime.map { frameTime - $0 } ?? (1.0 / 30.0)
+        let elapsed = lastFrameTime.map { frameTime - $0 } ?? 0
         lastFrameTime = frameTime
         let inset = scrollView.adjustedContentInset
         let minimum = -inset.top
@@ -137,12 +168,24 @@ final class ReaderAutoScrollDriver {
             self.driver = driver
         }
 
-        @objc func tick(_ timer: Timer) {
+        @objc func displayTick(_ link: CADisplayLink) {
+            guard let driver else {
+                link.invalidate()
+                return
+            }
+            driver.advanceFromDisplay(link)
+        }
+
+        @objc func startFallback(_: Timer) {
+            driver?.startFallback(target: self)
+        }
+
+        @objc func timerTick(_ timer: Timer) {
             guard let driver else {
                 timer.invalidate()
                 return
             }
-            driver.advance()
+            driver.advance(at: CACurrentMediaTime())
         }
     }
 }

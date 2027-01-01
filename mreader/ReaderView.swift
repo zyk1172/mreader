@@ -4331,26 +4331,9 @@ struct ContinuousScrollReader: View {
                             )
                         }
                     )
+                    .background(scrollViewAccessor)
                 }
                 .coordinateSpace(name: Self.coordinateSpaceName)
-                .background(ScrollViewAccessor(
-                    onResolve: { resolvedScrollView in
-                        if scrollView !== resolvedScrollView {
-                            scrollView = resolvedScrollView
-                        }
-                    },
-                    onScroll: {
-                        // A fast reverse flick can reach the top between visibility samples.
-                        // Record that the offset came from the user before deceleration ends.
-                        if let scrollView,
-                           scrollView.isDragging || scrollView.isDecelerating,
-                           scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 2 {
-                            runtimeState.lastStableContentOffsetY = scrollView.contentOffset.y
-                        }
-                        scheduleVisiblePageUpdate(delay: 0.04)
-                        scheduleScrollIdleProgressCommit()
-                    }
-                ))
                 .onAppear {
                     viewportSize = viewportProxy.size
                     restoreScrollPosition(proxy, animated: false)
@@ -4382,6 +4365,30 @@ struct ContinuousScrollReader: View {
                 }
             }
         }
+    }
+
+    private var scrollViewAccessor: ScrollViewAccessor {
+        // A ScrollView's own background can be a UIKit sibling of the actual
+        // scrolling view. Anchor the probe to its content so the scroll view
+        // is an ancestor when the probe walks the hierarchy.
+        ScrollViewAccessor(
+            onResolve: { resolvedScrollView in
+                if scrollView !== resolvedScrollView {
+                    scrollView = resolvedScrollView
+                }
+            },
+            onScroll: {
+                // A fast reverse flick can reach the top between visibility samples.
+                // Record that the offset came from the user before deceleration ends.
+                if let scrollView,
+                   scrollView.isDragging || scrollView.isDecelerating,
+                   scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 2 {
+                    runtimeState.lastStableContentOffsetY = scrollView.contentOffset.y
+                }
+                scheduleVisiblePageUpdate(delay: 0.04)
+                scheduleScrollIdleProgressCommit()
+            }
+        )
     }
 
     private func updateAutoScrollDriver() {
