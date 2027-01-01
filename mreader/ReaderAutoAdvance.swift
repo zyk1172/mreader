@@ -43,7 +43,7 @@ struct ReaderAutoPageTurnSchedule: Equatable {
 @MainActor
 final class ReaderAutoScrollDriver {
     private weak var scrollView: UIScrollView?
-    private var displayLink: CADisplayLink?
+    private var timer: Timer?
     private var lastFrameTime: CFTimeInterval?
     private var bottomReachedAt: CFTimeInterval?
     private var preciseOffset: CGFloat?
@@ -54,20 +54,20 @@ final class ReaderAutoScrollDriver {
     func start(in scrollView: UIScrollView, secondsPerScreen: Double, onStop: @escaping () -> Void) {
         self.secondsPerScreen = secondsPerScreen
         self.onStop = onStop
-        if self.scrollView === scrollView, displayLink != nil { return }
+        if self.scrollView === scrollView, timer != nil { return }
 
-        displayLink?.invalidate()
+        timer?.invalidate()
         self.scrollView = scrollView
         resetFrameState()
-        let target = DisplayLinkTarget(driver: self)
-        let link = CADisplayLink(target: target, selector: #selector(DisplayLinkTarget.tick(_:)))
-        link.add(to: .main, forMode: .common)
-        displayLink = link
+        let target = TickTarget(driver: self)
+        let timer = Timer(timeInterval: 1.0 / 30.0, target: target, selector: #selector(TickTarget.tick(_:)), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     func stop() {
-        displayLink?.invalidate()
-        displayLink = nil
+        timer?.invalidate()
+        timer = nil
         scrollView = nil
         onStop = nil
         resetFrameState()
@@ -86,7 +86,7 @@ final class ReaderAutoScrollDriver {
         callback?()
     }
 
-    private func advance(_ link: CADisplayLink) {
+    private func advance() {
         guard let scrollView, scrollView.window != nil else {
             finish()
             return
@@ -100,8 +100,8 @@ final class ReaderAutoScrollDriver {
             return
         }
 
-        let frameTime = link.targetTimestamp
-        let elapsed = lastFrameTime.map { frameTime - $0 } ?? 0
+        let frameTime = CACurrentMediaTime()
+        let elapsed = lastFrameTime.map { frameTime - $0 } ?? (1.0 / 30.0)
         lastFrameTime = frameTime
         let inset = scrollView.adjustedContentInset
         let minimum = -inset.top
@@ -130,19 +130,19 @@ final class ReaderAutoScrollDriver {
         }
     }
 
-    private final class DisplayLinkTarget: NSObject {
+    private final class TickTarget: NSObject {
         weak var driver: ReaderAutoScrollDriver?
 
         init(driver: ReaderAutoScrollDriver) {
             self.driver = driver
         }
 
-        @objc func tick(_ link: CADisplayLink) {
+        @objc func tick(_ timer: Timer) {
             guard let driver else {
-                link.invalidate()
+                timer.invalidate()
                 return
             }
-            driver.advance(link)
+            driver.advance()
         }
     }
 }
