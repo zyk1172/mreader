@@ -6487,7 +6487,7 @@ struct LocalImageView: View {
             }
     }
 
-    private var primaryLifecycleContent: some View {
+    private var imageLoadingContent: some View {
         sizedPageContent
             .task(id: imageLoadTaskID) {
                 await performImageLoadTask()
@@ -6498,6 +6498,10 @@ struct LocalImageView: View {
             .onChange(of: imageDisplayState, initial: true) { _, state in
                 onImageStateChange?(state == .ready, state == .failed)
             }
+    }
+
+    private var primaryLifecycleContent: some View {
+        imageLoadingContent
             .onChange(of: isZoomedIn) { _, zoomed in
                 handleZoomStateChange(zoomed)
             }
