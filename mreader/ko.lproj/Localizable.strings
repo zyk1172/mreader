@@ -88,6 +88,13 @@
 "reader.scrollSpeed.slow" = "느림";
 "reader.scrollSpeed.standard" = "보통";
 "reader.scrollSpeed.fast" = "빠름";
+"reader.autoAdvance.scroll" = "자동 스크롤";
+"reader.autoAdvance.turn" = "자동 페이지 넘기기";
+"reader.autoAdvance.screenInterval" = "화면당 %ld초";
+"reader.autoAdvance.pageInterval" = "페이지당 %ld초";
+"reader.autoAdvance.spreadInterval" = "펼침면당 %ld초";
+"reader.autoAdvance.start" = "시작";
+"reader.autoAdvance.pause" = "일시 정지";
 
 /* OCR Settings */
 "ocr.localMode" = "온디바이스 OCR";

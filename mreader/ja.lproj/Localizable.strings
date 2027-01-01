@@ -88,6 +88,13 @@
 "reader.scrollSpeed.slow" = "遅い";
 "reader.scrollSpeed.standard" = "標準";
 "reader.scrollSpeed.fast" = "速い";
+"reader.autoAdvance.scroll" = "自動スクロール";
+"reader.autoAdvance.turn" = "自動ページめくり";
+"reader.autoAdvance.screenInterval" = "1画面 %ld 秒";
+"reader.autoAdvance.pageInterval" = "1ページ %ld 秒";
+"reader.autoAdvance.spreadInterval" = "見開き %ld 秒";
+"reader.autoAdvance.start" = "開始";
+"reader.autoAdvance.pause" = "一時停止";
 
 /* OCR Settings */
 "ocr.localMode" = "オンデバイス OCR";

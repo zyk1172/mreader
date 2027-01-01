@@ -20,7 +20,7 @@ enum ReaderUITestFixture {
         let arguments = ProcessInfo.processInfo.arguments
         let longStrip = arguments.contains("-mreader-ui-testing-long-strip")
         let mode: ReadingMode
-        if longStrip {
+        if longStrip || arguments.contains("-mreader-ui-testing-scroll") {
             mode = .continuousScroll
         } else if arguments.contains("-mreader-ui-testing-vertical") {
             mode = .verticalPage

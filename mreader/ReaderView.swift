@@ -122,6 +122,8 @@ nonisolated enum ReadingMode: String, CaseIterable {
     case infiniteScroll
     case doublePage
     case guidedPanel
+
+    var isScrollingMode: Bool { self == .continuousScroll || self == .infiniteScroll }
 }
 
 nonisolated enum ReadingDirection: String, CaseIterable {
@@ -1377,6 +1379,8 @@ struct ReaderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var readerHasFocus: Bool
     @AppStorage("reader_controls_discovered") private var readerControlsDiscovered = false
+    @AppStorage(ReaderAutoAdvancePolicy.scrollSecondsKey) private var autoScrollSeconds = ReaderAutoAdvancePolicy.defaultScrollSeconds
+    @AppStorage(ReaderAutoAdvancePolicy.pageSecondsKey) private var autoPageSeconds = ReaderAutoAdvancePolicy.defaultPageSeconds
     
     @AppStorage("translation_target_language") private var translationTargetLanguage = TranslationTargetLanguage.simplifiedChinese.rawValue
     @AppStorage("translation_style_instructions") private var translationStyleInstructions = AITranslator.defaultTranslationStyleInstructions
@@ -1397,6 +1401,10 @@ struct ReaderView: View {
     @State private var lastScrubHapticAt = Date.distantPast
     @State private var showControls: Bool = false
     @State private var showComicSettings = false
+    @State private var showAutoAdvanceControls = false
+    @State private var isAutoAdvancing = false
+    @State private var idleTimerWasDisabled: Bool?
+    @State private var readyAutoTurnPages: Set<Int> = []
     @State private var showMangaVisionFeedbackSheet = false
     @State private var pendingMangaVisionHardCaseFeedback: MangaVisionHardCaseFeedback?
     @State private var mangaVisionHardCaseToast: String?
@@ -1456,6 +1464,89 @@ struct ReaderView: View {
         guard !manager.pages.isEmpty else { return false }
         if readingMode == .guidedPanel { return atFinalGuidedPanel }
         return furthestVisiblePageIndex(from: currentPageIndex) >= manager.pages.count - 1
+    }
+
+    private var canStartAutoAdvance: Bool {
+        if readingMode.isScrollingMode { return !manager.pages.isEmpty }
+        return readingMode != .guidedPanel && nextContainerPageIndex != nil
+    }
+
+    private var isAutoAdvanceInterrupted: Bool {
+        scenePhase != .active || showComicSettings || showBookmarkNoteAlert
+            || showOfflineTranslationStart || showOfflineTranslationManager
+            || showMangaVisionFeedbackSheet || showTranslationRoute
+            || isProgressScrubbing || isBurnInProtectionLocked || isDismissAnimating
+    }
+
+    private var nextContainerPageIndex: Int? {
+        ReaderAutoAdvancePolicy.nextPageIndex(
+            from: currentPageIndex, pageCount: manager.pages.count, isDoublePage: readingMode == .doublePage
+        )
+    }
+
+    private var autoTurnPageIndexes: ClosedRange<Int> {
+        let firstIndex = readingMode == .doublePage ? currentPageIndex - currentPageIndex % 2 : currentPageIndex
+        return firstIndex...max(firstIndex, furthestVisiblePageIndex(from: currentPageIndex))
+    }
+
+    private var automaticPageTurn: ReaderAutoPageTurnSchedule? {
+        guard isAutoAdvancing, !isAutoAdvanceInterrupted, !readingMode.isScrollingMode,
+              readingMode != .guidedPanel, let nextIndex = nextContainerPageIndex,
+              autoTurnPageIndexes.allSatisfy(readyAutoTurnPages.contains) else { return nil }
+        return ReaderAutoPageTurnSchedule(
+            currentIndex: currentPageIndex, nextIndex: nextIndex, seconds: ReaderAutoAdvancePolicy.pageSeconds(autoPageSeconds)
+        )
+    }
+
+    private var automaticScrollInterval: Double? {
+        guard isAutoAdvancing, !isAutoAdvanceInterrupted, readingMode.isScrollingMode else { return nil }
+        return ReaderAutoAdvancePolicy.scrollSeconds(autoScrollSeconds)
+    }
+
+    private func updateAutoTurnImageState(pageIndex: Int, isReady: Bool, didFail: Bool) {
+        guard autoTurnPageIndexes.contains(pageIndex) else { return }
+        if isReady {
+            readyAutoTurnPages.insert(pageIndex)
+        } else {
+            readyAutoTurnPages.remove(pageIndex)
+        }
+        if didFail { stopAutoAdvance() }
+    }
+
+    private func toggleAutoAdvance() {
+        if isAutoAdvancing {
+            stopAutoAdvance()
+        } else {
+            guard canStartAutoAdvance, !isAutoAdvanceInterrupted else { return }
+            idleTimerWasDisabled = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+            isAutoAdvancing = true
+            hideControls()
+        }
+        showAutoAdvanceControls = false
+        HapticManager.shared.play(.light)
+    }
+
+    private func stopAutoAdvance() {
+        guard isAutoAdvancing else { return }
+        isAutoAdvancing = false
+        if let idleTimerWasDisabled {
+            UIApplication.shared.isIdleTimerDisabled = idleTimerWasDisabled
+            self.idleTimerWasDisabled = nil
+        }
+        recordReaderInteraction()
+    }
+
+    private func performAutomaticPageTurn(_ turn: ReaderAutoPageTurnSchedule?) async {
+        guard let turn else { return }
+        do {
+            try await Task.sleep(for: .seconds(turn.seconds))
+        } catch {
+            return
+        }
+        guard !Task.isCancelled, turn == automaticPageTurn else { return }
+        pageTurnDirection = 1
+        currentPageIndex = turn.nextIndex
     }
 
     private func furthestVisiblePageIndex(from pageIndex: Int) -> Int {
@@ -1648,6 +1739,10 @@ struct ReaderView: View {
                     isOCRMagnificationVisible: isOCRMagnificationActive,
                     targetLanguage: selectedTranslationTarget.rawValue,
                     onTranslationStateChange: updateAITranslationProgress,
+                    onImageStateChange: updateAutoTurnImageState,
+                    onManualInteraction: stopAutoAdvance,
+                    onPreviousPage: previousContainerPage,
+                    onNextPage: nextContainerPage,
                     areControlsVisible: areReaderControlsVisible,
                     onShowControls: showControlsIfNeeded,
                     onHideControls: hideControls
@@ -1668,6 +1763,10 @@ struct ReaderView: View {
                     isOCRMagnificationVisible: isOCRMagnificationActive,
                     targetLanguage: selectedTranslationTarget.rawValue,
                     onTranslationStateChange: updateAITranslationProgress,
+                    onImageStateChange: updateAutoTurnImageState,
+                    onManualInteraction: stopAutoAdvance,
+                    onPreviousPage: previousContainerPage,
+                    onNextPage: nextContainerPage,
                     areControlsVisible: areReaderControlsVisible,
                     onShowControls: showControlsIfNeeded,
                     onHideControls: hideControls
@@ -1689,6 +1788,8 @@ struct ReaderView: View {
                     scrollProgress: comic.scrollProgress,
                     scrollPageProgress: comic.scrollPageProgress,
                     livePosition: liveScrollPosition,
+                    automaticScrollInterval: automaticScrollInterval,
+                    onAutoScrollStop: stopAutoAdvance,
                     onScrollPositionChange: saveScrollPosition,
                     onTranslationStateChange: updateAITranslationProgress,
                     areControlsVisible: areReaderControlsVisible,
@@ -1716,6 +1817,7 @@ struct ReaderView: View {
             TwoFingerSwipeDownDismissView(
                 onProgress: { progress in
                     guard !isDismissAnimating else { return }
+                    stopAutoAdvance()
                     if !reduceMotion { dismissGestureProgress = progress }
                     recordReaderInteraction()
                 },
@@ -1762,6 +1864,21 @@ struct ReaderView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .padding(12)
                 .zIndex(20)
+            }
+
+            if isAutoAdvancing && !areReaderControlsVisible {
+                Button(action: toggleAutoAdvance) {
+                    Image(systemName: "pause.fill")
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(.white)
+                        .background(.black.opacity(0.65), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("reader.autoAdvance.pause".localized)
+                .accessibilityIdentifier("mreader.reader.autoAdvance.pause")
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .zIndex(24)
             }
 
             if areReaderControlsVisible {
@@ -1990,6 +2107,7 @@ struct ReaderView: View {
         .onDisappear {
             // Reader 会话结束必须先阻止所有新工作，再释放内存缓存。
             // 磁盘缓存保留，重新打开时仍可快速恢复；这里只清理会话内存和在途任务。
+            stopAutoAdvance()
             let closingSessionID = readerSessionID
             ReaderSessionRegistry.shared.deactivate(closingSessionID)
             readerSessionSetupTask?.cancel()
@@ -2029,6 +2147,13 @@ struct ReaderView: View {
 
     var body: some View {
         readerLifecycleView
+        .task(id: automaticPageTurn) { [turn = automaticPageTurn] in
+            await performAutomaticPageTurn(turn)
+        }
+        .onChange(of: isAutoAdvanceInterrupted) { _, interrupted in
+            if interrupted { stopAutoAdvance() }
+        }
+        .onChange(of: readingMode) { _, _ in stopAutoAdvance() }
         .statusBar(hidden: true)
         .onChange(of: currentPageIndex) { oldValue, newValue in
             let clampedValue = min(max(newValue, 0), max(0, manager.pages.count - 1))
@@ -2039,10 +2164,11 @@ struct ReaderView: View {
             if newValue != oldValue {
                 pageTurnDirection = newValue > oldValue ? 1 : -1
                 recordReadingActivity()
-                recordReaderInteraction()
+                if !isAutoAdvancing { recordReaderInteraction() }
             }
-            let isScrollingMode = readingMode == .continuousScroll || readingMode == .infiniteScroll
-            if !isScrollingMode {
+            if !readingMode.isScrollingMode {
+                readyAutoTurnPages.formIntersection(autoTurnPageIndexes)
+                if isOnLastPage { stopAutoAdvance() }
                 persistReadingProgress(pageIndex: clampedValue, reason: "currentPageIndexChanged", force: true)
             }
             preloadPages(around: clampedValue)
@@ -2061,6 +2187,7 @@ struct ReaderView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .background || newPhase == .inactive else { return }
+            stopAutoAdvance()
             recordReadingActivity()
             persistCurrentReaderPosition(reason: "scenePhase-\(newPhase)", force: true)
         }
@@ -2158,6 +2285,7 @@ struct ReaderView: View {
                             step: 1,
                             onEditingChanged: { isEditing in
                                 if isEditing {
+                                    stopAutoAdvance()
                                     isProgressScrubbing = true
                                     HapticManager.shared.prepare()
                                     return
@@ -2399,10 +2527,16 @@ struct ReaderView: View {
                 .font(.system(.headline, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.white)
-                .frame(minWidth: 76, minHeight: 44)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(minHeight: 44)
                 .accessibilityIdentifier("mreader.reader.progress")
 
             Spacer(minLength: 4)
+
+            if readingMode != .guidedPanel && !manager.pages.isEmpty {
+                autoAdvanceButton
+            }
 
             Button {
                 if let bookmark = currentBookmark {
@@ -2465,6 +2599,49 @@ struct ReaderView: View {
             .accessibilityIdentifier("mreader.reader.settings")
         }
         .contentShape(Rectangle())
+    }
+
+    private var autoAdvanceButton: some View {
+        let scrolling = readingMode.isScrollingMode
+        let title = (scrolling ? "reader.autoAdvance.scroll" : "reader.autoAdvance.turn").localized
+        let intervalLabel = switch readingMode {
+        case .continuousScroll, .infiniteScroll: "reader.autoAdvance.screenInterval"
+        case .doublePage: "reader.autoAdvance.spreadInterval"
+        default: "reader.autoAdvance.pageInterval"
+        }
+        let interval = Binding<Double>(
+            get: {
+                scrolling ? ReaderAutoAdvancePolicy.scrollSeconds(autoScrollSeconds)
+                    : ReaderAutoAdvancePolicy.pageSeconds(autoPageSeconds)
+            },
+            set: { value in
+                if scrolling { autoScrollSeconds = value } else { autoPageSeconds = value }
+            }
+        )
+        return Button {
+            recordReaderInteraction()
+            showAutoAdvanceControls = true
+        } label: {
+            Image(systemName: isAutoAdvancing ? "play.circle.fill" : "play.circle")
+                .font(.system(size: 19, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("mreader.reader.autoAdvance")
+        .popover(isPresented: $showAutoAdvanceControls, arrowEdge: .top) {
+            ReaderAutoAdvanceControls(
+                title: title,
+                intervalLabel: intervalLabel,
+                range: scrolling ? ReaderAutoAdvancePolicy.scrollSecondsRange : ReaderAutoAdvancePolicy.pageSecondsRange,
+                seconds: interval,
+                isRunning: isAutoAdvancing,
+                canStart: canStartAutoAdvance,
+                onToggle: toggleAutoAdvance
+            )
+            .presentationCompactAdaptation(.popover)
+        }
     }
 
     private var comicSettingsSheet: some View {
@@ -3043,6 +3220,7 @@ struct ReaderView: View {
     }
 
     private func jumpToPageIndex(_ requestedIndex: Int, dismissSettings: Bool) {
+        stopAutoAdvance()
         let targetIndex = ReaderProgressStripPolicy.clampedPageIndex(
             requestedIndex,
             totalPages: manager.pages.count
@@ -3114,9 +3292,9 @@ struct ReaderView: View {
             progress: progress,
             pageProgress: pageProgress
         )
-        if pageIndex != currentPageIndex ||
-            abs(progress - lastSavedScrollProgress) > 0.001 ||
-            abs(pageProgress - lastSavedScrollPageProgress) > 0.004 {
+        if !isAutoAdvancing,
+           pageIndex != currentPageIndex || abs(progress - lastSavedScrollProgress) > 0.001
+               || abs(pageProgress - lastSavedScrollPageProgress) > 0.004 {
             recordReaderInteraction()
         }
         persistReadingProgress(
@@ -3372,56 +3550,29 @@ struct ReaderView: View {
         }
     }
 
-    private func previousPage() {
-        guard currentPageIndex > 0 else {
+    private func previousContainerPage() {
+        stopAutoAdvance()
+        let isDoublePage = readingMode == .doublePage
+        let firstPageIndex = isDoublePage ? currentPageIndex - currentPageIndex % 2 : currentPageIndex
+        guard firstPageIndex > 0 else {
             HapticManager.shared.play(.warning)
             return
         }
         HapticManager.shared.play(.light)
         pageTurnDirection = -1
-        currentPageIndex = max(0, currentPageIndex - 1)
+        currentPageIndex = max(0, firstPageIndex - (isDoublePage ? 2 : 1))
     }
 
-    private func nextPage() {
-        guard currentPageIndex < max(0, manager.pages.count - 1) else {
+    private func nextContainerPage() {
+        stopAutoAdvance()
+        guard let next = nextContainerPageIndex else {
             HapticManager.shared.play(.warning)
             showControlsIfNeeded()
             return
         }
         HapticManager.shared.play(.light)
         pageTurnDirection = 1
-        currentPageIndex = min(max(0, manager.pages.count - 1), currentPageIndex + 1)
-    }
-
-    private func previousContainerPage() {
-        if readingMode == .doublePage {
-            let leftPageIndex = currentPageIndex - currentPageIndex % 2
-            guard leftPageIndex > 0 else {
-                HapticManager.shared.play(.warning)
-                return
-            }
-            HapticManager.shared.play(.light)
-            pageTurnDirection = -1
-            currentPageIndex = max(0, leftPageIndex - 2)
-        } else {
-            previousPage()
-        }
-    }
-
-    private func nextContainerPage() {
-        if readingMode == .doublePage {
-            let leftPageIndex = currentPageIndex - currentPageIndex % 2
-            guard leftPageIndex + 2 <= max(0, manager.pages.count - 1) else {
-                HapticManager.shared.play(.warning)
-                showControlsIfNeeded()
-                return
-            }
-            HapticManager.shared.play(.light)
-            pageTurnDirection = 1
-            currentPageIndex = min(max(0, manager.pages.count - 1), leftPageIndex + 2)
-        } else {
-            nextPage()
-        }
+        currentPageIndex = next
     }
     
     private func toggleControls() {
@@ -3459,6 +3610,7 @@ struct ReaderView: View {
         guard isBurnInProtectionEnabled,
               !isBurnInProtectionLocked,
               now.timeIntervalSince(lastReaderInteractionAt) >= BurnInProtectionPolicy.timeout else { return }
+        stopAutoAdvance()
         recordReadingActivity()
         persistCurrentReaderPosition(reason: "burnInProtection", force: true)
         UIApplication.shared.isIdleTimerDisabled = false
@@ -3468,6 +3620,7 @@ struct ReaderView: View {
 
     private func completeTwoFingerDismiss() {
         guard !isDismissAnimating else { return }
+        stopAutoAdvance()
         isDismissAnimating = true
         HapticManager.shared.play(.medium)
         recordReadingActivity()
@@ -4020,6 +4173,7 @@ private final class ReaderScrollRuntimeState {
     var visiblePageUpdateWorkItem: DispatchWorkItem?
     var scrollIdleTimer: DispatchSourceTimer?
     var lastStableContentOffsetY: CGFloat = 0
+    var nextAutomaticProgressCommit = ContinuousClock.now
 
     func cancelScheduledWork() {
         visiblePageUpdateWorkItem?.cancel()
@@ -4088,6 +4242,8 @@ struct ContinuousScrollReader: View {
     let scrollProgress: Double
     let scrollPageProgress: Double
     let livePosition: ReaderLiveScrollPositionStore
+    let automaticScrollInterval: Double?
+    let onAutoScrollStop: () -> Void
     let onScrollPositionChange: (Int, Double, Double) -> Void
     let onTranslationStateChange: (Bool) -> Void
     let areControlsVisible: Bool
@@ -4102,6 +4258,12 @@ struct ContinuousScrollReader: View {
     @State private var runtimeState = ReaderScrollRuntimeState()
     @State private var viewportSize: CGSize = .zero
     @State private var didRestorePosition = false
+    @State private var autoScrollDriver = ReaderAutoScrollDriver()
+
+    private var activeAutomaticScrollInterval: Double? {
+        guard didRestorePosition, scrollView != nil else { return nil }
+        return automaticScrollInterval
+    }
 
     var body: some View {
         GeometryReader { viewportProxy in
@@ -4141,6 +4303,7 @@ struct ContinuousScrollReader: View {
                                 isPageTapGestureEnabled: !areControlsVisible,
                                 isSingleFingerPanEnabled: ReaderGestureGate.allowsSingleFingerPan(readingMode: readingMode),
                                 onTranslationStateChange: onTranslationStateChange,
+                                onZoomChange: { zoomed in if zoomed { onAutoScrollStop() } },
                                 onPreviousPage: { stepScroll(-1) },
                                 onNextPage: { stepScroll(1) },
                                 areControlsVisible: areControlsVisible,
@@ -4198,6 +4361,8 @@ struct ContinuousScrollReader: View {
                 .onChange(of: scrollJumpRequestID) { _, _ in
                     restoreScrollPosition(proxy, animated: true)
                 }
+                .onChange(of: activeAutomaticScrollInterval, initial: true) { _, _ in updateAutoScrollDriver() }
+                .onChange(of: scrollView) { _, _ in updateAutoScrollDriver() }
                 .onPreferenceChange(ScrollViewportSizePreferenceKey.self) { size in
                     guard size != .zero else { return }
                     viewportSize = size
@@ -4210,6 +4375,7 @@ struct ContinuousScrollReader: View {
                     scheduleVisiblePageUpdate(delay: 0.04)
                 }
                 .onDisappear {
+                    autoScrollDriver.stop()
                     runtimeState.cancelScheduledWork()
                     restoreState.cancel()
                     updateCurrentPageFromVisibleFrames(forceNotifyProgress: true)
@@ -4218,8 +4384,17 @@ struct ContinuousScrollReader: View {
         }
     }
 
+    private func updateAutoScrollDriver() {
+        guard let interval = activeAutomaticScrollInterval, let scrollView else {
+            autoScrollDriver.stop()
+            return
+        }
+        autoScrollDriver.start(in: scrollView, secondsPerScreen: interval, onStop: onAutoScrollStop)
+    }
+
     private func stepScroll(_ direction: Int) {
         guard let scrollView else { return }
+        onAutoScrollStop()
         let now = Date()
         guard now.timeIntervalSince(runtimeState.lastStepTime) > 0.24 else { return }
         runtimeState.lastStepTime = now
@@ -4359,10 +4534,16 @@ struct ContinuousScrollReader: View {
     }
 
     private func updateCurrentPageFromVisibleFrames(forceNotifyProgress: Bool = false) {
+        // The idle debounce does not fire during continuous movement. Save a
+        // periodic checkpoint through the same sampled scroll-progress path.
+        let now = ContinuousClock.now
+        let isAutoSaveDue = activeAutomaticScrollInterval != nil
+            && now >= runtimeState.nextAutomaticProgressCommit
+        if isAutoSaveDue { runtimeState.nextAutomaticProgressCommit = now.advanced(by: .seconds(2)) }
         updateCurrentPageFromViewport(
             frames: pageMetrics.frames,
             viewportSize: viewportSize,
-            forceNotifyProgress: forceNotifyProgress
+            forceNotifyProgress: forceNotifyProgress || isAutoSaveDue
         )
     }
 
@@ -5341,6 +5522,10 @@ struct AnimatedPageReader: View {
     let isOCRMagnificationVisible: Bool
     let targetLanguage: String
     let onTranslationStateChange: (Bool) -> Void
+    let onImageStateChange: (Int, Bool, Bool) -> Void
+    let onManualInteraction: () -> Void
+    let onPreviousPage: () -> Void
+    let onNextPage: () -> Void
     let areControlsVisible: Bool
     let onShowControls: () -> Void
     let onHideControls: () -> Void
@@ -5383,6 +5568,7 @@ struct AnimatedPageReader: View {
                         guard ReaderGestureGate.allowsSinglePageTurn(isZoomed: isPageZoomed) else { return }
                         state = readingMode == .verticalPage ? value.translation.height : value.translation.width
                     }
+                    .onChanged { _ in onManualInteraction() }
                     .onEnded { value in
                         guard ReaderGestureGate.allowsSinglePageTurn(isZoomed: isPageZoomed) else { return }
                         let axisLength = readingMode == .verticalPage ? geo.size.height : geo.size.width
@@ -5390,9 +5576,9 @@ struct AnimatedPageReader: View {
                         let rawDelta = readingMode == .verticalPage ? value.translation.height : value.translation.width
                         let logicalDelta = PageTurnPolicy.forwardDelta(rawDelta, vertical: readingMode == .verticalPage, rtl: isRTL)
                         if logicalDelta > threshold {
-                            nextPage()
+                            onNextPage()
                         } else if logicalDelta < -threshold {
-                            previousPage()
+                            onPreviousPage()
                         }
                     }
             )
@@ -5503,35 +5689,19 @@ struct AnimatedPageReader: View {
             onZoomChange: { zoomed in
                 guard index == currentPageIndex else { return }
                 isPageZoomed = zoomed
+                if zoomed { onManualInteraction() }
             },
-            onPreviousPage: previousPage,
-            onNextPage: nextPage,
+            onImageStateChange: { ready, failed in
+                if index == currentPageIndex { onImageStateChange(index, ready, failed) }
+            },
+            onPreviousPage: onPreviousPage,
+            onNextPage: onNextPage,
             areControlsVisible: areControlsVisible,
             onShowControls: onShowControls,
             onHideControls: onHideControls
         )
     }
 
-    private func previousPage() {
-        guard currentPageIndex > 0 else {
-            HapticManager.shared.play(.warning)
-            return
-        }
-        HapticManager.shared.play(.light)
-        pageTurnDirection = -1
-        currentPageIndex = max(0, currentPageIndex - 1)
-    }
-
-    private func nextPage() {
-        guard currentPageIndex < max(0, pages.count - 1) else {
-            HapticManager.shared.play(.warning)
-            onShowControls()
-            return
-        }
-        HapticManager.shared.play(.light)
-        pageTurnDirection = 1
-        currentPageIndex = min(max(0, pages.count - 1), currentPageIndex + 1)
-    }
 }
 
 struct DoublePageReader: View {
@@ -5547,6 +5717,10 @@ struct DoublePageReader: View {
     let isOCRMagnificationVisible: Bool
     let targetLanguage: String
     let onTranslationStateChange: (Bool) -> Void
+    let onImageStateChange: (Int, Bool, Bool) -> Void
+    let onManualInteraction: () -> Void
+    let onPreviousPage: () -> Void
+    let onNextPage: () -> Void
     let areControlsVisible: Bool
     let onShowControls: () -> Void
     let onHideControls: () -> Void
@@ -5589,14 +5763,15 @@ struct DoublePageReader: View {
                         guard ReaderGestureGate.allowsDoublePageTurn(zoomedPageIndexes: zoomedPageIndexes) else { return }
                         state = value.translation.width
                     }
+                    .onChanged { _ in onManualInteraction() }
                     .onEnded { value in
                         guard ReaderGestureGate.allowsDoublePageTurn(zoomedPageIndexes: zoomedPageIndexes) else { return }
                         let threshold = max(geo.size.width * 0.2, 72)
                         let logicalDelta = PageTurnPolicy.forwardDelta(value.translation.width, vertical: false, rtl: isRTL)
                         if logicalDelta > threshold {
-                            nextSpread()
+                            onNextPage()
                         } else if logicalDelta < -threshold {
-                            previousSpread()
+                            onPreviousPage()
                         }
                     }
             )
@@ -5632,10 +5807,12 @@ struct DoublePageReader: View {
                 // 按页登记：左页回到 1x 不能把右页的放大状态一起清掉。
                 if zoomed {
                     zoomedPageIndexes.insert(index)
+                    onManualInteraction()
                 } else {
                     zoomedPageIndexes.remove(index)
                 }
             },
+            onImageStateChange: { ready, failed in onImageStateChange(index, ready, failed) },
             onPreviousPage: {},
             onNextPage: {},
             areControlsVisible: areControlsVisible,
@@ -5685,26 +5862,6 @@ struct DoublePageReader: View {
         }
     }
 
-    private func previousSpread() {
-        guard leftPageIndex > 0 else {
-            HapticManager.shared.play(.warning)
-            return
-        }
-        HapticManager.shared.play(.light)
-        pageTurnDirection = -1
-        currentPageIndex = max(0, leftPageIndex - 2)
-    }
-
-    private func nextSpread() {
-        guard leftPageIndex + 2 <= max(0, pages.count - 1) else {
-            HapticManager.shared.play(.warning)
-            onShowControls()
-            return
-        }
-        HapticManager.shared.play(.light)
-        pageTurnDirection = 1
-        currentPageIndex = min(max(0, pages.count - 1), leftPageIndex + 2)
-    }
 }
 
 private struct PageCurlTransitionModifier: AnimatableModifier {
@@ -6071,6 +6228,7 @@ struct LocalImageView: View {
     var onTranslationStateChange: (Bool) -> Void = { _ in }
     /// 缩放态回传：外层翻页容器据此在 scale > 1 时屏蔽翻页拖拽。
     var onZoomChange: (Bool) -> Void = { _ in }
+    var onImageStateChange: ((Bool, Bool) -> Void)? = nil
     let onPreviousPage: () -> Void
     let onNextPage: () -> Void
     let areControlsVisible: Bool
@@ -6167,6 +6325,15 @@ struct LocalImageView: View {
 
     private var imageLoadTaskID: String {
         "\(url.absoluteString)#delay=\(Int((imageLoadDelay * 1_000).rounded()))#retain=\(retainsDecodedImage)"
+    }
+
+    private enum ImageDisplayState: Equatable {
+        case loading, ready, failed
+    }
+
+    private var imageDisplayState: ImageDisplayState {
+        if loadedPageURL == url { return .ready }
+        return loadFailed ? .failed : .loading
     }
 
     var body: some View {
@@ -6327,6 +6494,9 @@ struct LocalImageView: View {
             }
             .onDisappear {
                 handleLocalImageDisappear()
+            }
+            .onChange(of: imageDisplayState, initial: true) { _, state in
+                onImageStateChange?(state == .ready, state == .failed)
             }
             .onChange(of: isZoomedIn) { _, zoomed in
                 handleZoomStateChange(zoomed)
