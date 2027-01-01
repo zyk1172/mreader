@@ -215,9 +215,10 @@ struct MangaVisionRuntimeFoundationTests {
     @Test func newerReaderSessionCancelsOlderDeferredRuntimeUnload() async throws {
         let directory = temporaryCacheDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
+        let inferenceGate = RuntimeFoundationInferenceGate()
         let provider = RuntimeFoundationFakeProvider(
             manifest: makeManifest(build: "reader-session-race"),
-            delayMilliseconds: 60
+            inferenceGate: inferenceGate
         )
         let service = MangaVisionService(provider: provider, cacheDirectory: directory)
         let firstSession = UUID()
@@ -238,12 +239,21 @@ struct MangaVisionRuntimeFoundationTests {
             )
         }
 
-        try await Task.sleep(nanoseconds: 10_000_000)
+        // Wait for the inference to actually start and the in-flight request to be
+        // registered, so releaseReaderSessionMemory schedules a deferred unload instead
+        // of releasing the runtime immediately on a loaded CI runner.
+        await inferenceGate.waitUntilStarted()
+        for _ in 0..<100 {
+            if await service.inFlightConsumerCountForDiagnostics() == 1 { break }
+            await Task.yield()
+        }
+        #expect(await service.inFlightConsumerCountForDiagnostics() == 1)
+
         await service.releaseReaderSessionMemory(sessionID: firstSession)
         await service.beginReaderSession(sessionID: secondSession)
+        await inferenceGate.open()
         _ = try await request.value
 
-        try await Task.sleep(nanoseconds: 5_000_000)
         let releasesBeforeSecondClose = await provider.runtimeReleaseCalls()
         #expect(releasesBeforeSecondClose == 0)
 
